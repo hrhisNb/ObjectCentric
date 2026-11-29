@@ -1,0 +1,649 @@
+"""MuJoCo bowl-lift environment for reward ablation with contact priors."""
+
+from pathlib import Path
+
+import gymnasium as gym
+import mujoco
+import numpy as np
+import trimesh
+from gymnasium import spaces
+from scipy.spatial.transform import Rotation
+
+from sim.contact_geometry import SurfaceRegion
+from sim.pad_contact import build_pad_model
+from sim.ppo_contact_rewards import (
+    StableLiftSuccessTracker,
+    action_smoothness_reward,
+    build_observation,
+    contact_reward,
+    contact_terms,
+    object_follow_reward,
+    sample_patch,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATA_ROOT = PROJECT_ROOT / "data"
+SPIDER_ROOT = DATA_ROOT / "external" / "spider" / "processed" / "dexycb_lifted"
+OBJECT_MESH = DATA_ROOT / "raw" / "models" / "024_bowl" / "textured_simple.obj"
+CONTACT_LABELS = (
+    DATA_ROOT
+    / "processed"
+    / "dexycb_20200709_150906_geometric"
+    / "labels_contact_c2dex_geometric.npz"
+)
+SCENE_TEMPLATE = (
+    SPIDER_ROOT
+    / "{hand}"
+    / "right"
+    / "dexycb_01_right_024_bowl_20200709_150906_00"
+    / "scene.xml"
+)
+REWARD_MODES = ("paper-Rf", "exact-point", "soft-region", "no-contact-control")
+FINGERS = ("thumb", "index", "middle")
+PREGRASP_FRAME_BY_HAND = {"inspire": 29, "allegro": 46}
+PREGRASP_CLEARANCE_BY_HAND = {"inspire": 0.0, "allegro": 0.070}
+
+
+def _matrix_from_wxyz(quaternion):
+    quaternion = np.asarray(quaternion, dtype=float)
+    quaternion /= np.linalg.norm(quaternion)
+    return Rotation.from_quat(np.r_[quaternion[1:], quaternion[0]]).as_matrix()
+
+
+def _wxyz_from_matrix(matrix):
+    xyzw = Rotation.from_matrix(matrix).as_quat()
+    return np.r_[xyzw[3], xyzw[:3]]
+
+
+def _quat_multiply_wxyz(left, right):
+    lw, lx, ly, lz = np.asarray(left, dtype=float)
+    rw, rx, ry, rz = np.asarray(right, dtype=float)
+    return np.array(
+        [
+            lw * rw - lx * rx - ly * ry - lz * rz,
+            lw * rx + lx * rw + ly * rz - lz * ry,
+            lw * ry - lx * rz + ly * rw + lz * rx,
+            lw * rz + lx * ry - ly * rx + lz * rw,
+        ]
+    )
+
+
+def _yaw_matrix(angle):
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _geodesic_angle(left, right):
+    relative = np.asarray(left).T @ np.asarray(right)
+    return float(np.linalg.norm(Rotation.from_matrix(relative).as_rotvec()))
+
+
+def _matrix_from_wxyz_numpy(quaternion):
+    w, x, y, z = np.asarray(quaternion, dtype=float) / np.linalg.norm(quaternion)
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+        ]
+    )
+
+
+class BowlContactEnv(gym.Env):
+    metadata = {"render_modes": ["rgb_array"], "render_fps": 30}
+
+    def __init__(
+        self,
+        hand="inspire",
+        reward_mode="soft-region",
+        seed=0,
+        episode_seconds=3.0,
+        control_repeat=3,
+        patch_points=96,
+        randomize_reset=True,
+        render_mode=None,
+    ):
+        super().__init__()
+        if hand not in ("inspire", "allegro"):
+            raise ValueError(f"Unknown hand: {hand}")
+        if reward_mode not in REWARD_MODES:
+            raise ValueError(f"Unknown reward mode: {reward_mode}")
+        self.hand = hand
+        self.reward_mode = reward_mode
+        self.seed_value = int(seed)
+        self.randomize_reset = bool(randomize_reset)
+        self.render_mode = render_mode
+        self.control_repeat = int(control_repeat)
+        self.episode_seconds = float(episode_seconds)
+
+        built = build_pad_model(SCENE_TEMPLATE.as_posix().format(hand=hand), hand)
+        self.scene_path = Path(SCENE_TEMPLATE.as_posix().format(hand=hand))
+        self.reference_path = self.scene_path.parent / "0" / "trajectory_mjwp.npz"
+        self.model = built.model
+        self.pads = built.contacts
+        self._pad_site_ids = np.array(
+            [self.model.site(pad.site_name).id for pad in built.contacts], dtype=int
+        )
+        self.data = mujoco.MjData(self.model)
+        self.data_ref = mujoco.MjData(self.model)
+        self.sim_dt = float(self.model.opt.timestep)
+        if not np.isclose(float(control_repeat) * self.sim_dt, 0.03):
+            raise ValueError("The approved policy rate is 30 Hz (3 steps x 0.01 s)")
+        self.max_sim_steps = int(round(self.episode_seconds / self.sim_dt))
+        self.max_control_steps = self.max_sim_steps // self.control_repeat
+        self.control_dt = self.control_repeat * self.sim_dt
+
+        self.object_joint_id = self.model.joint("right_object_joint").id
+        self.object_qpos_adr = int(self.model.jnt_qposadr[self.object_joint_id])
+        self.object_body_id = self.model.body("right_object").id
+        self.palm_site_id = self.model.site("right_palm").id
+
+        self.actuator_joint_qpos = np.array(
+            [int(self.model.jnt_qposadr[int(self.model.actuator_trnid[i, 0])]) for i in range(self.model.nu)]
+        )
+        self.actuator_joint_dof = np.array(
+            [int(self.model.jnt_dofadr[int(self.model.actuator_trnid[i, 0])]) for i in range(self.model.nu)]
+        )
+        self.ctrl_low = np.asarray(self.model.actuator_ctrlrange[:, 0], dtype=float)
+        self.ctrl_high = np.asarray(self.model.actuator_ctrlrange[:, 1], dtype=float)
+        self.qvel_scale = np.array(
+            [0.5, 0.5, 0.5, 2.0, 2.0, 2.0] + [4.0] * (self.model.nu - 6),
+            dtype=float,
+        )
+        action_scale = np.array([0.01, 0.01, 0.01, 0.05, 0.05, 0.05] + [0.08] * (self.model.nu - 6))
+        self.action_scale = action_scale
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(self.model.nu,), dtype=np.float32)
+        self._obs_dim = 2 * self.model.nu + 28
+        self.observation_space = spaces.Box(
+            -np.inf, np.inf, shape=(self._obs_dim,), dtype=np.float32
+        )
+
+        self.geom_names = tuple(
+            mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, i) or ""
+            for i in range(self.model.ngeom)
+        )
+        self._hand_geom = np.array([name.startswith("collision_hand_") for name in self.geom_names])
+        self._object_geom = np.array([name.startswith("right_object_") for name in self.geom_names])
+        self._floor_geom = np.array([name == "floor" for name in self.geom_names])
+
+        reference = np.load(self.reference_path)["qpos"]
+        if reference.ndim == 3:
+            reference = reference.reshape(-1, self.model.nq)
+        self.reference_q = np.asarray(reference, dtype=float)
+        if self.reference_q.shape[1] != self.model.nq:
+            raise ValueError("Reference trajectory dimension does not match the model")
+        self.pregrasp_frame = int(PREGRASP_FRAME_BY_HAND[hand])
+        self.pregrasp_clearance = float(PREGRASP_CLEARANCE_BY_HAND[hand])
+        self.reference_start_frame = self.pregrasp_frame
+
+        self.patches = self._build_patch_cache(patch_points)
+        self._soft_patch_points = np.stack([patch.points for patch in self.patches])
+        self._soft_patch_normals = np.stack([patch.normals for patch in self.patches])
+        self._exact_patch_points = np.stack(
+            [patch.center for patch in self.patches]
+        )[:, None, :]
+        self._exact_patch_normals = np.stack(
+            [patch.center_normal for patch in self.patches]
+        )[:, None, :]
+        palm_reference = []
+        for q in self.reference_q:
+            self.data_ref.qpos[:] = q
+            mujoco.mj_forward(self.model, self.data_ref)
+            palm_reference.append(
+                (
+                    self.data_ref.site_xpos[self.palm_site_id].copy(),
+                    self.data_ref.site_xmat[self.palm_site_id].reshape(3, 3).copy(),
+                )
+            )
+        self.palm_reference_position = np.array([item[0] for item in palm_reference])
+        self.palm_reference_rotation = np.array([item[1] for item in palm_reference])
+
+        self._build_canonical_reset()
+        self._success_tracker = StableLiftSuccessTracker(0.10, 0.3)
+        self._prev_action = np.zeros(self.action_space.shape, dtype=float)
+        self._success_awarded = False
+        self._rng = np.random.default_rng(self.seed_value)
+        self._renderer = None
+
+    def _reference_path(self):
+        return SCENE_TEMPLATE.with_name("0").parent / "0" / "trajectory_mjwp.npz"
+
+    def _build_patch_cache(self, n_points):
+        mesh = trimesh.load(OBJECT_MESH, process=False)
+        mesh = mesh.to_mesh() if isinstance(mesh, trimesh.Scene) else mesh
+        patches = []
+        with np.load(CONTACT_LABELS) as labels:
+            object_pose_cam = np.asarray(labels["object_pose_cam"][32], dtype=float)
+            for finger in range(3):
+                points = np.asarray(labels["stable_points_by_finger"][32, finger], dtype=float)
+                points = points[np.isfinite(points).all(axis=1)]
+                hand_indices = np.asarray(
+                    labels["stable_hand_idx_by_finger"][32, finger], dtype=int
+                )
+                hand_indices = hand_indices[hand_indices >= 0]
+                if not len(hand_indices):
+                    raise ValueError(f"No hand normal indices for finger {finger}")
+                hand_normals_obj = (
+                    np.asarray(labels["hand_normals_cam"][32, hand_indices], dtype=float)
+                    @ object_pose_cam[:3, :3]
+                )
+                mean_hand_normal = hand_normals_obj.mean(axis=0)
+                mean_hand_normal /= np.linalg.norm(mean_hand_normal)
+                region = SurfaceRegion.from_points(
+                    mesh, points, 0.01, normal_hint=-mean_hand_normal
+                )
+                opposition = float(-np.dot(mean_hand_normal, region.normal_local))
+                if opposition <= 0.5:
+                    raise ValueError(
+                        f"Finger {finger} patch normal disagrees with hand normal (-dot={opposition:.4f})"
+                    )
+                patches.append(sample_patch(region, n_points=n_points, seed=finger))
+        return tuple(patches)
+
+    def _joint_address(self, name):
+        joint_id = self.model.joint(name).id
+        return int(self.model.jnt_qposadr[joint_id])
+
+    def _hand_object_contacts(self):
+        hand_object = 0
+        thumb = False
+        other = False
+        for idx in range(self.data.ncon):
+            g1, g2 = (int(value) for value in self.data.contact.geom[idx])
+            hand_pair = (self._hand_geom[g1] and self._object_geom[g2]) or (
+                self._hand_geom[g2] and self._object_geom[g1]
+            )
+            if not hand_pair:
+                continue
+            hand_id = g1 if self._hand_geom[g1] else g2
+            hand_object += 1
+            if "_thumb_" in self.geom_names[hand_id]:
+                thumb = True
+            else:
+                other = True
+        return hand_object, thumb and other
+
+    def _floor_object_contacts(self):
+        count = 0
+        for idx in range(self.data.ncon):
+            g1, g2 = (int(value) for value in self.data.contact.geom[idx])
+            if (self._floor_geom[g1] and self._object_geom[g2]) or (
+                self._floor_geom[g2] and self._object_geom[g1]
+            ):
+                count += 1
+        return count
+
+    def _build_canonical_reset(self):
+        frame = self.pregrasp_frame
+        pre_grasp_q = self.reference_q[frame].copy()
+        self.data.qpos[:] = pre_grasp_q
+        self.data.qvel[:] = 0.0
+        self.data.ctrl[:] = pre_grasp_q[self.actuator_joint_qpos]
+        mujoco.mj_forward(self.model, self.data)
+        if self.pregrasp_clearance > 0.0:
+            palm_before = self.data.site_xpos[self.palm_site_id].copy()
+            jacobian = np.zeros((3, 3))
+            epsilon = 1e-5
+            for column, address in enumerate(self.actuator_joint_qpos[:3]):
+                self.data.qpos[address] += epsilon
+                mujoco.mj_forward(self.model, self.data)
+                jacobian[:, column] = (
+                    self.data.site_xpos[self.palm_site_id] - palm_before
+                ) / epsilon
+                self.data.qpos[address] -= epsilon
+            mujoco.mj_forward(self.model, self.data)
+            delta = np.linalg.solve(
+                jacobian, np.array([0.0, 0.0, self.pregrasp_clearance])
+            )
+            for joint, address in enumerate(self.actuator_joint_qpos[:3]):
+                pre_grasp_q[address] += delta[joint]
+            self.data.qpos[:] = pre_grasp_q
+            self.data.qvel[:] = 0.0
+            self.data.ctrl[:] = pre_grasp_q[self.actuator_joint_qpos]
+        for actuator in range(self.model.nu):
+            self.data.ctrl[actuator] = self.data.qpos[self.actuator_joint_qpos[actuator]]
+        settle = int(round(2.0 / self.sim_dt))
+        for _ in range(settle):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+        if self._floor_object_contacts() == 0:
+            raise RuntimeError("Bowl did not settle on the support surface")
+        if self._hand_object_contacts()[0] != 0:
+            raise RuntimeError("Bowl contacted the pre-grasp hand while settling")
+        self._pre_grasp_q = self.data.qpos.copy()
+        self._pre_grasp_lift = self.pregrasp_clearance
+        self._rest_object_position = self.data.qpos[
+            self.object_qpos_adr:self.object_qpos_adr + 3
+        ].copy()
+        self._rest_object_quaternion = self.data.qpos[
+            self.object_qpos_adr + 3:self.object_qpos_adr + 7
+        ].copy()
+        self._rest_object_quaternion /= np.linalg.norm(self._rest_object_quaternion)
+
+        raw_position = self.reference_q[:, self.object_qpos_adr:self.object_qpos_adr + 3]
+        raw_quaternion = self.reference_q[:, self.object_qpos_adr + 3:self.object_qpos_adr + 7]
+        raw_rotation = np.array([_matrix_from_wxyz(q) for q in raw_quaternion])
+        initial_rotation = raw_rotation[frame]
+        rest_rotation = _matrix_from_wxyz(self._rest_object_quaternion)
+        alignment = rest_rotation @ initial_rotation.T
+        canonical_position = (
+            self._rest_object_position
+            + (alignment @ (raw_position - raw_position[frame]).T).T
+        )
+        canonical_rotation = np.array([alignment @ rotation for rotation in raw_rotation])
+        self._canonical_reference_position = canonical_position
+        self._canonical_reference_rotation = canonical_rotation
+        wrist_pos_names = ("right_pos_x", "right_pos_y", "right_pos_z")
+        wrist_rot_names = ("right_rot_x", "right_rot_y", "right_rot_z")
+        wrist_ids = [self.model.joint(name).id for name in wrist_pos_names + wrist_rot_names]
+        wrist_bodies = {int(self.model.jnt_bodyid[jid]) for jid in wrist_ids}
+        if len(wrist_bodies) != 1:
+            raise RuntimeError("Expected all 6 wrist root joints on one base body")
+        wrist_body_id = next(iter(wrist_bodies))
+        if int(self.model.body_parentid[wrist_body_id]) != 0:
+            raise RuntimeError("Expected wrist base body to be a direct child of world")
+        expected_axes = np.vstack([np.eye(3), np.eye(3)])
+        for idx, jid in enumerate(wrist_ids):
+            if not np.allclose(self.model.jnt_axis[jid], expected_axes[idx], atol=1e-6):
+                raise RuntimeError(f"Unexpected wrist joint axis for joint id {jid}")
+        self._wrist_pos_adrs = np.array(
+            [int(self.model.jnt_qposadr[self.model.joint(name).id]) for name in wrist_pos_names],
+            dtype=int,
+        )
+        self._wrist_rot_adrs = np.array(
+            [int(self.model.jnt_qposadr[self.model.joint(name).id]) for name in wrist_rot_names],
+            dtype=int,
+        )
+        self._wrist_body_pos = np.array(self.model.body_pos[wrist_body_id], dtype=float, copy=True)
+        self._wrist_body_rot = _matrix_from_wxyz(self.model.body_quat[wrist_body_id])
+        self._wrist_rot_low = np.array(
+            [self.model.jnt_range[self.model.joint(name).id, 0] for name in wrist_rot_names],
+            dtype=float,
+        )
+        self._wrist_rot_high = np.array(
+            [self.model.jnt_range[self.model.joint(name).id, 1] for name in wrist_rot_names],
+            dtype=float,
+        )
+
+    def _unwrap_wrist_euler(self, angles, reference):
+        unwrapped = np.empty(3, dtype=float)
+        for axis in range(3):
+            candidates = [angles[axis] + 2.0 * np.pi * k for k in (-2, -1, 0, 1, 2)]
+            in_range = [
+                value
+                for value in candidates
+                if self._wrist_rot_low[axis] - 1e-9 <= value <= self._wrist_rot_high[axis] + 1e-9
+            ]
+            pool = in_range if in_range else candidates
+            unwrapped[axis] = min(pool, key=lambda value: abs(value - reference[axis]))
+        return unwrapped
+
+    def _apply_planar_hand(self, q, dx, dy, dyaw):
+        q = np.asarray(q, dtype=float).copy()
+        q_pos = q[self._wrist_pos_adrs]
+        q_rot = q[self._wrist_rot_adrs]
+        body_pos = self._wrist_body_pos + self._wrist_body_rot @ q_pos
+        body_rot = self._wrist_body_rot @ Rotation.from_euler("XYZ", q_rot).as_matrix()
+
+        yaw = _yaw_matrix(dyaw)
+        new_body_pos = (
+            self._rest_object_position
+            + np.array([dx, dy, 0.0], dtype=float)
+            + yaw @ (body_pos - self._rest_object_position)
+        )
+        new_body_rot = yaw @ body_rot
+
+        q[self._wrist_pos_adrs] = self._wrist_body_rot.T @ (new_body_pos - self._wrist_body_pos)
+        euler = Rotation.from_matrix(self._wrist_body_rot.T @ new_body_rot).as_euler("XYZ")
+        q[self._wrist_rot_adrs] = self._unwrap_wrist_euler(euler, q_rot)
+        return q
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        if seed is not None:
+            self._rng = np.random.default_rng(int(seed))
+        attempts = 0
+        for attempts in range(1, 51):
+            if self.randomize_reset:
+                dx = float(self._rng.uniform(-0.05, 0.05))
+                dy = float(self._rng.uniform(-0.05, 0.05))
+                dyaw = float(self._rng.uniform(-np.pi / 6.0, np.pi / 6.0))
+            else:
+                dx = dy = dyaw = 0.0
+            yaw = _yaw_matrix(dyaw)
+            rest_rotation = _matrix_from_wxyz(self._rest_object_quaternion)
+            object_position = self._rest_object_position + np.array([dx, dy, 0.0])
+            object_rotation = yaw @ rest_rotation
+            object_quaternion = _wxyz_from_matrix(object_rotation)
+
+            q = self._apply_planar_hand(self._pre_grasp_q, dx, dy, dyaw)
+            self.data.qpos[:] = q
+            self.data.qpos[self.object_qpos_adr:self.object_qpos_adr + 3] = object_position
+            self.data.qpos[self.object_qpos_adr + 3:self.object_qpos_adr + 7] = object_quaternion
+            self.data.qvel[:] = 0.0
+            self._ctrl_target = np.array(
+                [self.data.qpos[address] for address in self.actuator_joint_qpos],
+                dtype=float,
+            )
+            self.data.ctrl[:] = self._ctrl_target
+            mujoco.mj_forward(self.model, self.data)
+            hand_contacts, _ = self._hand_object_contacts()
+            if hand_contacts == 0 and self._floor_object_contacts() > 0:
+                break
+        else:
+            raise RuntimeError(
+                f"Reset failed after {attempts} re-sampling attempts for seed={seed}"
+            )
+
+        self._sim_step = 0
+        self._control_step = 0
+        self._episode_origin_position = object_position.copy()
+        self._episode_origin_quaternion = object_quaternion.copy()
+        self._episode_yaw = dyaw
+        self._episode_initial_z = float(self.data.xpos[self.object_body_id, 2])
+        self._success_tracker.reset()
+        self._success = False
+        self._success_awarded = False
+        self._prev_action[:] = 0.0
+        self._ref_q_episode = np.array(
+            [self._apply_planar_hand(q_ref, dx, dy, dyaw) for q_ref in self.reference_q]
+        )
+        self._ref_object_position = (
+            object_position
+            + (yaw @ (self._canonical_reference_position - self._rest_object_position).T).T
+        )
+        self._ref_object_rotation = np.array(
+            [yaw @ rotation for rotation in self._canonical_reference_rotation]
+        )
+        info = self._episode_info(hand_contacts)
+        info["reset_attempts"] = int(attempts)
+        return self._observation(), info
+
+    def _reference_index(self):
+        return min(
+            self.reference_start_frame + self._sim_step,
+            len(self._ref_q_episode) - 1,
+        )
+
+    def _reference_pose(self):
+        idx = self._reference_index()
+        return self._ref_object_position[idx], self._ref_object_rotation[idx], idx
+
+    def _current_object_pose(self):
+        return (
+            self.data.xpos[self.object_body_id].copy(),
+            self.data.xmat[self.object_body_id].reshape(3, 3).copy(),
+        )
+
+    def _pad_local(self, position, rotation):
+        world_points = self.data.site_xpos[self._pad_site_ids]
+        world_normals = self.data.site_xmat[self._pad_site_ids].reshape(-1, 3, 3)[:, :, 2]
+        points = (world_points - position) @ rotation
+        normals = world_normals @ rotation
+        return points, normals
+
+    def _contact_reward(self, position=None, rotation=None):
+        if position is None or rotation is None:
+            position, rotation = self._current_object_pose()
+        pad_points, pad_normals = self._pad_local(position, rotation)
+        if self.reward_mode == "exact-point":
+            patch_points = self._exact_patch_points
+            patch_normals = self._exact_patch_normals
+        else:
+            patch_points = self._soft_patch_points
+            patch_normals = self._soft_patch_normals
+        return contact_reward(
+            pad_points, pad_normals, patch_points, patch_normals
+        )
+
+    def _object_follow_reward(self, current_position=None, current_rotation=None):
+        if current_position is None or current_rotation is None:
+            current_position, current_rotation = self._current_object_pose()
+        target_position, target_rotation, _ = self._reference_pose()
+        return object_follow_reward(
+            current_position,
+            current_rotation,
+            target_position,
+            target_rotation,
+        )
+
+    def _robot_follow_reward(self):
+        idx = self._reference_index()
+        q = self.data.qpos[self.actuator_joint_qpos]
+        q_ref = self._ref_q_episode[idx][self.actuator_joint_qpos]
+        joint_term = 1.0 - np.tanh(np.linalg.norm(q - q_ref))
+        current_position = self.data.site_xpos[self.palm_site_id]
+        current_rotation = self.data.site_xmat[self.palm_site_id].reshape(3, 3)
+        ref_position = self.palm_reference_position[idx]
+        ref_rotation = self.palm_reference_rotation[idx]
+        ref_position = (
+            self._episode_origin_position
+            + (_yaw_matrix(self._episode_yaw) @ (ref_position - self._rest_object_position))
+        )
+        ref_rotation = _yaw_matrix(self._episode_yaw) @ ref_rotation
+        position_term = 1.0 - np.tanh(np.linalg.norm(current_position - ref_position))
+        rotation_term = 1.0 - np.tanh(_geodesic_angle(current_rotation, ref_rotation))
+        return float(0.1 * joint_term + position_term + rotation_term)
+
+    def _observation(self):
+        idx = self._reference_index()
+        target_position = self._ref_object_position[idx]
+        target_quaternion = _wxyz_from_matrix(self._ref_object_rotation[idx])
+        object_position, object_rotation = self._current_object_pose()
+        palm_position = self.data.site_xpos[self.palm_site_id]
+        palm_rotation = self.data.site_xmat[self.palm_site_id].reshape(3, 3)
+        pad_points_local, _ = self._pad_local(object_position, object_rotation)
+        return build_observation(
+            self.data.qpos[self.actuator_joint_qpos],
+            self.ctrl_low,
+            self.ctrl_high,
+            self.data.qvel[self.actuator_joint_dof],
+            self.qvel_scale,
+            object_position,
+            _wxyz_from_matrix(object_rotation),
+            self._episode_origin_position,
+            self._episode_origin_quaternion,
+            target_position,
+            target_quaternion,
+            palm_position,
+            _wxyz_from_matrix(palm_rotation),
+            pad_points_local,
+            self._sim_step / max(1, self.max_sim_steps - 1),
+        )
+
+    def _episode_info(self, hand_contacts=None, soft_reward=None):
+        if hand_contacts is None:
+            hand_contacts, _ = self._hand_object_contacts()
+        if soft_reward is None:
+            soft_reward = self._contact_reward().reward
+        lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
+        return {
+            "hand_object_contacts": int(hand_contacts),
+            "floor_object_contacts": int(self._floor_object_contacts()),
+            "lift_m": lift,
+            "progress": self._sim_step / max(1, self.max_sim_steps - 1),
+            "soft_contact_reward": float(soft_reward),
+            "success": bool(self._success),
+        }
+
+    def step(self, action):
+        action = np.nan_to_num(np.asarray(action, dtype=np.float32))
+        action = np.clip(action, -1.0, 1.0)
+        smooth_term = 0.0
+        self._ctrl_target = np.clip(
+            self._ctrl_target + self.action_scale * action,
+            self.ctrl_low,
+            self.ctrl_high,
+        )
+        self.data.ctrl[:] = self._ctrl_target
+        for _ in range(self.control_repeat):
+            mujoco.mj_step(self.model, self.data)
+            self._sim_step += 1
+        self._control_step += 1
+
+        object_position, object_rotation = self._current_object_pose()
+        odom = self._object_follow_reward(object_position, object_rotation)
+        hand_contacts, thumb_and_other = self._hand_object_contacts()
+        contact_result = self._contact_reward(object_position, object_rotation)
+        lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
+
+        geometry_term, binary_term = contact_terms(
+            self.reward_mode, contact_result.reward, thumb_and_other
+        )
+        contact_term = geometry_term + binary_term
+        follow_term = self._robot_follow_reward() if self.reward_mode == "paper-Rf" else 0.0
+        self._success = self._success_tracker.update(
+            lift, hand_contacts > 0, self.control_dt
+        )
+        success_event = bool(self._success and not self._success_awarded)
+        if success_event:
+            self._success_awarded = True
+            success_reward = 10.0
+        elif (
+            self._success
+            and lift >= self._success_tracker.lift_threshold_m
+            and hand_contacts > 0
+        ):
+            success_reward = 0.5
+        else:
+            success_reward = 0.0
+        reward = follow_term + odom + contact_term + success_reward
+
+        terminated = False
+        truncated = bool(self._control_step >= self.max_control_steps)
+        info = self._episode_info(hand_contacts, geometry_term)
+        info.update(
+            {
+                "reward_follow": float(follow_term),
+                "reward_object": float(odom),
+                "reward_contact": float(contact_term),
+                "reward_contact_geometry": float(geometry_term),
+                "reward_contact_binary": float(binary_term),
+                "reward_smooth": float(smooth_term),
+                "reward_success": float(success_reward),
+                "reward_total": float(reward),
+                "success_event": success_event,
+                "contact_distance_mm": (1000.0 * contact_result.distances).tolist(),
+                "contact_alignment": contact_result.alignments.tolist(),
+            }
+        )
+        self._prev_action[:] = action
+        return self._observation(), float(reward), terminated, truncated, info
+
+    def render(self):
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(self.model, height=480, width=720)
+            camera = mujoco.MjvCamera()
+            camera.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            camera.trackbodyid = self.object_body_id
+            camera.distance = 0.65
+            camera.azimuth = 140
+            camera.elevation = -20
+            self._render_camera = camera
+        self._renderer.update_scene(self.data, camera=self._render_camera)
+        return self._renderer.render()
+
+    def close(self):
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None

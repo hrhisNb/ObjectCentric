@@ -1,0 +1,114 @@
+{
+  "timestamp": "2026-11-29 16:30:14",
+  "gates": {
+    "reward_unit_tests": {
+      "returncode": 0,
+      "pass": true,
+      "stdout_tail": [],
+      "stderr_tail": [
+        ".................................",
+        "----------------------------------------------------------------------",
+        "Ran 33 tests in 6.824s",
+        "",
+        "OK"
+      ]
+    },
+    "static_stability": [
+      {
+        "hand": "inspire",
+        "duration_s": 3.0,
+        "object_drift_mm": 0.039545865545536525,
+        "hand_object_contacts": 0,
+        "pass": true
+      },
+      {
+        "hand": "allegro",
+        "duration_s": 3.0,
+        "object_drift_mm": 0.056118509758186094,
+        "hand_object_contacts": 0,
+        "pass": true
+      }
+    ],
+    "reset_geometry": [
+      {
+        "hand": "inspire",
+        "seeds": 20,
+        "min_soft_reward": 1.0265520849884497,
+        "max_object_offset_m": 0.05416525485430234,
+        "max_abs_yaw_rad": 0.4987212423899009,
+        "max_pad_equivariance_err_mm": 1.7874387323223523e-13,
+        "pad_equivariance_threshold_mm": 0.1,
+        "rf_t0_min": 2.0993499573031684,
+        "rf_t0_max": 2.0993502766924297,
+        "rf_t0_spread": 3.193892612607385e-07,
+        "rf_spread_threshold": 1e-05,
+        "failures": [],
+        "pass": true
+      },
+      {
+        "hand": "allegro",
+        "seeds": 20,
+        "min_soft_reward": 0.9294175494653606,
+        "max_object_offset_m": 0.05416525485430234,
+        "max_abs_yaw_rad": 0.4987212423899009,
+        "max_pad_equivariance_err_mm": 1.582311261321048e-13,
+        "pad_equivariance_threshold_mm": 0.1,
+        "rf_t0_min": 2.0262273286678862,
+        "rf_t0_max": 2.0262273303184184,
+        "rf_t0_spread": 1.6505321553950125e-09,
+        "rf_spread_threshold": 1e-05,
+        "failures": [],
+        "pass": true
+      }
+    ],
+    "reward_timing": [
+      {
+        "hand": "inspire",
+        "samples_us": [
+          43.34785000537522,
+          43.55585000303108,
+          43.64684999745805,
+          43.783050001366064,
+          43.55265000049258
+        ],
+        "median_us": 43.55585000303108,
+        "threshold_us": 50.0,
+        "pass": true
+      },
+      {
+        "hand": "allegro",
+        "samples_us": [
+          43.26730000320822,
+          43.010450004658196,
+          42.89579999749549,
+          42.851250000239816,
+          42.56370000075549
+        ],
+        "median_us": 42.89579999749549,
+        "threshold_us": 50.0,
+        "pass": true
+      }
+    ],
+    "vector_throughput": [
+      {
+        "hand": "inspire",
+        "n_envs": 8,
+        "steps": 200,
+        "elapsed_s": 0.6041576999996323,
+        "sps": 2648.3151667204997,
+        "threshold_sps": 2000.0,
+        "pass": true
+      },
+      {
+        "hand": "allegro",
+        "n_envs": 8,
+        "steps": 200,
+        "elapsed_s": 0.4872577000060119,
+        "sps": 3283.6833568361444,
+        "threshold_sps": 2000.0,
+        "pass": true
+      }
+    ]
+  },
+  "pass": true
+}

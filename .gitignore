@@ -1,0 +1,8 @@
+.venv*/
+__pycache__/
+*.pyc
+data/
+mano_v1_2/
+repos/
+docs/videos/*.mp4
+docs/logs/*.log

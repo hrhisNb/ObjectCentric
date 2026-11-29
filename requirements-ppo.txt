@@ -1,0 +1,19 @@
+# Local development and 4090 Linux training environment.
+# Install with an explicit CUDA wheel index; do not let PyPI select a CPU build.
+# uv: UV_INDEX_STRATEGY=unsafe-best-match uv pip install -r requirements-ppo.txt
+# pip: python -m pip install -r requirements-ppo.txt
+--extra-index-url https://download.pytorch.org/whl/cu126
+
+torch==2.6.0+cu126
+numpy==1.26.4
+gymnasium==1.2.1
+stable-baselines3==2.8.0
+mujoco==3.7.0
+scipy==1.17.1
+trimesh==5.2.1
+rtree>=1.4
+matplotlib>=3.8
+imageio==2.38.2
+imageio-ffmpeg==0.6.0
+tensorboard>=2.16
+psutil>=5.9

@@ -1,0 +1,22 @@
+{
+  "hand": "inspire",
+  "scene": "D:\\ObjectCentric\\data\\external\\spider\\processed\\dexycb_lifted\\inspire\\right\\dexycb_01_right_024_bowl_20200709_150906_00\\scene.xml",
+  "source_record": "D:\\ObjectCentric\\data\\external\\spider\\processed\\dexycb_lifted\\inspire\\right\\dexycb_01_right_024_bowl_20200709_150906_00\\0\\trajectory_mjwp.npz",
+  "evidence_type": "released_recorded_states_plus_separate_saved_control_rollout",
+  "recorded_state_replay": {
+    "steps": 175,
+    "duration_seconds": 1.7400000000000013,
+    "object_lift_from_first_to_max_mm": 568.0631175637245
+  },
+  "saved_control_rollout": {
+    "steps": 175,
+    "object_position_error_mm_median": 31.154772336860585,
+    "object_position_error_mm_max": 320.1602714805121,
+    "object_rotation_error_deg_median": 26.859073733429444,
+    "object_rotation_error_deg_max": 36.97008803770697,
+    "note": "Diagnostics only, not a task-success claim or a new SPIDER optimization run."
+  },
+  "video": "D:\\ObjectCentric\\docs\\videos\\spider_inspire_official_recorded_state_replay.mp4",
+  "video_frames": 88,
+  "wall_seconds": 7.204000000027008
+}

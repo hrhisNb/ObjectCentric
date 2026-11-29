@@ -1,0 +1,22 @@
+{
+  "hand": "allegro",
+  "scene": "D:\\ObjectCentric\\data\\external\\spider\\processed\\dexycb_lifted\\allegro\\right\\dexycb_01_right_024_bowl_20200709_150906_00\\scene.xml",
+  "source_record": "D:\\ObjectCentric\\data\\external\\spider\\processed\\dexycb_lifted\\allegro\\right\\dexycb_01_right_024_bowl_20200709_150906_00\\0\\trajectory_mjwp.npz",
+  "evidence_type": "released_recorded_states_plus_separate_saved_control_rollout",
+  "recorded_state_replay": {
+    "steps": 175,
+    "duration_seconds": 1.7400000000000013,
+    "object_lift_from_first_to_max_mm": -598.8562013953924
+  },
+  "saved_control_rollout": {
+    "steps": 175,
+    "object_position_error_mm_median": 1.5990517128037636,
+    "object_position_error_mm_max": 4.440490934226065,
+    "object_rotation_error_deg_median": 2.613946975799825,
+    "object_rotation_error_deg_max": 4.482471465114811,
+    "note": "Diagnostics only, not a task-success claim or a new SPIDER optimization run."
+  },
+  "video": "D:\\ObjectCentric\\docs\\videos\\spider_allegro_official_recorded_state_replay.mp4",
+  "video_frames": 88,
+  "wall_seconds": 6.89100000000326
+}
