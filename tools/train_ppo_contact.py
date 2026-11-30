@@ -108,6 +108,11 @@ def summarize_evaluation(results):
     airborne_steps = np.array([item["airborne_steps"] for item in results], dtype=float)
     max_airborne_mm = np.array([item["max_airborne_lift_mm"] for item in results], dtype=float)
     final_tilts = np.array([item["final_tilt_deg"] for item in results], dtype=float)
+    max_ho_pens = np.array([item["max_ho_penetration_mm"] for item in results], dtype=float)
+    p95_ho_pens = np.array([item["p95_ho_penetration_mm"] for item in results], dtype=float)
+    max_self_pens = np.array([item["max_self_penetration_mm"] for item in results], dtype=float)
+    max_floor_pens = np.array([item["max_floor_penetration_mm"] for item in results], dtype=float)
+    max_torques = np.array([item["max_finger_torque_nm"] for item in results], dtype=float)
     dropped = int(sum(item["success_then_dropped"] for item in results))
     return {
         "episodes": total,
@@ -125,6 +130,16 @@ def summarize_evaluation(results):
         "final_tilt_deg_mean": float(np.mean(final_tilts)) if total else 0.0,
         "final_tilt_deg_median": float(np.median(final_tilts)) if total else 0.0,
         "final_tilt_deg_max": float(np.max(final_tilts)) if total else 0.0,
+        "max_ho_penetration_mm_mean": float(np.mean(max_ho_pens)) if total else 0.0,
+        "max_ho_penetration_mm_median": float(np.median(max_ho_pens)) if total else 0.0,
+        "max_ho_penetration_mm_p95": float(np.percentile(max_ho_pens, 95)) if total else 0.0,
+        "max_ho_penetration_mm_max": float(np.max(max_ho_pens)) if total else 0.0,
+        "p95_ho_penetration_mm_median": float(np.median(p95_ho_pens)) if total else 0.0,
+        "p95_ho_penetration_mm_max": float(np.max(p95_ho_pens)) if total else 0.0,
+        "max_self_penetration_mm_max": float(np.max(max_self_pens)) if total else 0.0,
+        "max_floor_penetration_mm_max": float(np.max(max_floor_pens)) if total else 0.0,
+        "max_finger_torque_nm_median": float(np.median(max_torques)) if total else 0.0,
+        "max_finger_torque_nm_max": float(np.max(max_torques)) if total else 0.0,
         "max_lift_mm_mean": float(np.mean(max_lifts_mm)) if total else 0.0,
         "max_lift_mm_median": float(np.median(max_lifts_mm)) if total else 0.0,
         "max_lift_mm_min": float(np.min(max_lifts_mm)) if total else 0.0,
@@ -159,6 +174,10 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
         airborne_steps = 0
         max_airborne_lift_mm = 0.0
         final_tilt_deg = 0.0
+        ho_pens = []
+        max_self_pen_mm = 0.0
+        max_floor_pen_mm = 0.0
+        max_finger_torque_nm = 0.0
         contact_steps = 0
         control_steps = 0
         success = False
@@ -178,6 +197,10 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
             max_lift = max(max_lift, lift)
             final_lift = lift
             final_tilt_deg = float(info["object_tilt_deg"])
+            ho_pens.append(float(info["hand_object_penetration_mm"]))
+            max_self_pen_mm = max(max_self_pen_mm, float(info["hand_self_penetration_mm"]))
+            max_floor_pen_mm = max(max_floor_pen_mm, float(info["hand_floor_penetration_mm"]))
+            max_finger_torque_nm = max(max_finger_torque_nm, float(info["max_finger_torque_nm"]))
             if int(info["floor_object_contacts"]) == 0:
                 airborne_steps += 1
                 max_airborne_lift_mm = max(max_airborne_lift_mm, 1000.0 * lift)
@@ -210,6 +233,11 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
                 "airborne_steps": int(airborne_steps),
                 "max_airborne_lift_mm": float(max_airborne_lift_mm),
                 "final_tilt_deg": float(final_tilt_deg),
+                "max_ho_penetration_mm": float(np.max(ho_pens)) if ho_pens else 0.0,
+                "p95_ho_penetration_mm": float(np.percentile(ho_pens, 95)) if ho_pens else 0.0,
+                "max_self_penetration_mm": float(max_self_pen_mm),
+                "max_floor_penetration_mm": float(max_floor_pen_mm),
+                "max_finger_torque_nm": float(max_finger_torque_nm),
                 "success_then_dropped": bool(
                     success
                     and post_success_min_lift is not None

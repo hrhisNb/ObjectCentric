@@ -42,7 +42,9 @@ SCENE_TEMPLATE = (
 REWARD_MODES = ("paper-Rf", "exact-point", "soft-region", "no-contact-control")
 FINGERS = ("thumb", "index", "middle")
 PREGRASP_FRAME_BY_HAND = {"inspire": 29, "allegro": 46}
-PREGRASP_CLEARANCE_BY_HAND = {"inspire": 0.0, "allegro": 0.070}
+PREGRASP_CLEARANCE_BY_HAND = {"inspire": 0.0, "allegro": 0.075}
+MAX_FINGER_CTRL_LAG_RAD = 0.10
+MAX_CLEAN_PENETRATION_MM = 4.0
 
 
 def _matrix_from_wxyz(quaternion):
@@ -167,7 +169,12 @@ class BowlContactEnv(gym.Env):
             for i in range(self.model.ngeom)
         )
         self._hand_geom = np.array([name.startswith("collision_hand_") for name in self.geom_names])
-        self._object_geom = np.array([name.startswith("right_object_") for name in self.geom_names])
+        self._object_geom = np.array(
+            [
+                name.startswith("right_object_") and name != "right_object_visual"
+                for name in self.geom_names
+            ]
+        )
         self._floor_geom = np.array([name == "floor" for name in self.geom_names])
 
         reference = np.load(self.reference_path)["qpos"]
@@ -276,6 +283,28 @@ class BowlContactEnv(gym.Env):
             ):
                 count += 1
         return count
+
+    def _contact_penetrations_mm(self):
+        ho_pen = 0.0
+        self_pen = 0.0
+        floor_pen = 0.0
+        for idx in range(self.data.ncon):
+            dist = float(self.data.contact.dist[idx])
+            if dist >= 0.0:
+                continue
+            pen_mm = -dist * 1000.0
+            g1, g2 = (int(value) for value in self.data.contact.geom[idx])
+            h1, h2 = bool(self._hand_geom[g1]), bool(self._hand_geom[g2])
+            if h1 and h2:
+                if pen_mm > self_pen:
+                    self_pen = pen_mm
+            elif (h1 and self._object_geom[g2]) or (h2 and self._object_geom[g1]):
+                if pen_mm > ho_pen:
+                    ho_pen = pen_mm
+            elif (h1 and self._floor_geom[g2]) or (h2 and self._floor_geom[g1]):
+                if pen_mm > floor_pen:
+                    floor_pen = pen_mm
+        return ho_pen, self_pen, floor_pen
 
     def _build_canonical_reset(self):
         frame = self.pregrasp_frame
@@ -570,7 +599,14 @@ class BowlContactEnv(gym.Env):
             self._sim_step / max(1, self.max_sim_steps - 1),
         )
 
-    def _episode_info(self, hand_contacts=None, soft_reward=None, floor_contacts=None, object_rotation=None):
+    def _episode_info(
+        self,
+        hand_contacts=None,
+        soft_reward=None,
+        floor_contacts=None,
+        object_rotation=None,
+        penetrations_mm=None,
+    ):
         if hand_contacts is None:
             hand_contacts, _ = self._hand_object_contacts()
         if floor_contacts is None:
@@ -579,11 +615,17 @@ class BowlContactEnv(gym.Env):
             soft_reward = self._contact_reward().reward
         if object_rotation is None:
             object_rotation = self.data.xmat[self.object_body_id].reshape(3, 3)
+        if penetrations_mm is None:
+            penetrations_mm = self._contact_penetrations_mm()
+        ho_pen_mm, self_pen_mm, floor_pen_mm = penetrations_mm
         lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
         tilt_deg = float(np.degrees(np.arccos(np.clip(object_rotation[2, 2], -1.0, 1.0))))
         return {
             "hand_object_contacts": int(hand_contacts),
             "floor_object_contacts": int(floor_contacts),
+            "hand_object_penetration_mm": float(ho_pen_mm),
+            "hand_self_penetration_mm": float(self_pen_mm),
+            "hand_floor_penetration_mm": float(floor_pen_mm),
             "lift_m": lift,
             "object_tilt_deg": tilt_deg,
             "progress": self._sim_step / max(1, self.max_sim_steps - 1),
@@ -600,11 +642,24 @@ class BowlContactEnv(gym.Env):
             self.ctrl_low,
             self.ctrl_high,
         )
+        q_fingers = self.data.qpos[self.actuator_joint_qpos[6:]]
+        self._ctrl_target[6:] = np.clip(
+            self._ctrl_target[6:],
+            np.maximum(self.ctrl_low[6:], q_fingers - MAX_FINGER_CTRL_LAG_RAD),
+            np.minimum(self.ctrl_high[6:], q_fingers + MAX_FINGER_CTRL_LAG_RAD),
+        )
         self.data.ctrl[:] = self._ctrl_target
         for _ in range(self.control_repeat):
             mujoco.mj_step(self.model, self.data)
             self._sim_step += 1
         self._control_step += 1
+        q_fingers_post = self.data.qpos[self.actuator_joint_qpos[6:]]
+        self._ctrl_target[6:] = np.clip(
+            self._ctrl_target[6:],
+            np.maximum(self.ctrl_low[6:], q_fingers_post - MAX_FINGER_CTRL_LAG_RAD),
+            np.minimum(self.ctrl_high[6:], q_fingers_post + MAX_FINGER_CTRL_LAG_RAD),
+        )
+        self.data.ctrl[6:] = self._ctrl_target[6:]
 
         object_position, object_rotation = self._current_object_pose()
         target_position, target_rotation, _ = self._reference_pose()
@@ -618,6 +673,8 @@ class BowlContactEnv(gym.Env):
         )
         hand_contacts, thumb_and_other = self._hand_object_contacts()
         floor_contacts = self._floor_object_contacts()
+        ho_pen_mm, self_pen_mm, floor_pen_mm = self._contact_penetrations_mm()
+        max_finger_torque_nm = float(np.max(np.abs(self.data.actuator_force[6:])))
         contact_result = self._contact_reward(object_position, object_rotation)
         lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
 
@@ -637,9 +694,14 @@ class BowlContactEnv(gym.Env):
             else 0.0
         )
 
-        airborne_opposed = bool(thumb_and_other) and (floor_contacts == 0)
+        airborne_clean_opposed = (
+            bool(thumb_and_other)
+            and (floor_contacts == 0)
+            and (ho_pen_mm <= MAX_CLEAN_PENETRATION_MM)
+            and (self_pen_mm <= MAX_CLEAN_PENETRATION_MM)
+        )
         self._success = self._success_tracker.update(
-            lift, airborne_opposed, self.control_dt
+            lift, airborne_clean_opposed, self.control_dt
         )
         success_event = bool(self._success and not self._success_awarded)
         if success_event:
@@ -648,7 +710,7 @@ class BowlContactEnv(gym.Env):
         elif (
             self._success
             and lift >= self._success_tracker.lift_threshold_m
-            and airborne_opposed
+            and airborne_clean_opposed
         ):
             success_reward = 4.0
         else:
@@ -662,9 +724,11 @@ class BowlContactEnv(gym.Env):
             geometry_term,
             floor_contacts=floor_contacts,
             object_rotation=object_rotation,
+            penetrations_mm=(ho_pen_mm, self_pen_mm, floor_pen_mm),
         )
         info.update(
             {
+                "max_finger_torque_nm": max_finger_torque_nm,
                 "reward_follow": float(follow_term),
                 "reward_object": float(odom),
                 "reward_contact": float(contact_term),
@@ -684,16 +748,26 @@ class BowlContactEnv(gym.Env):
 
     def render(self):
         if self._renderer is None:
-            self._renderer = mujoco.Renderer(self.model, height=480, width=720)
-            camera = mujoco.MjvCamera()
-            camera.type = mujoco.mjtCamera.mjCAMERA_TRACKING
-            camera.trackbodyid = self.object_body_id
-            camera.distance = 0.65
-            camera.azimuth = 140
-            camera.elevation = -20
-            self._render_camera = camera
-        self._renderer.update_scene(self.data, camera=self._render_camera)
-        return self._renderer.render()
+            self._renderer = mujoco.Renderer(self.model, height=480, width=640)
+            cam_outer = mujoco.MjvCamera()
+            cam_outer.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            cam_outer.trackbodyid = self.object_body_id
+            cam_outer.distance = 0.55
+            cam_outer.azimuth = 140
+            cam_outer.elevation = -22
+            cam_inner = mujoco.MjvCamera()
+            cam_inner.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            cam_inner.trackbodyid = self.object_body_id
+            cam_inner.distance = 0.50
+            cam_inner.azimuth = -40
+            cam_inner.elevation = -35
+            self._render_camera_outer = cam_outer
+            self._render_camera_inner = cam_inner
+        self._renderer.update_scene(self.data, camera=self._render_camera_outer)
+        img_outer = self._renderer.render()
+        self._renderer.update_scene(self.data, camera=self._render_camera_inner)
+        img_inner = self._renderer.render()
+        return np.hstack([img_outer, img_inner])
 
     def close(self):
         if self._renderer is not None:

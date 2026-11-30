@@ -3,10 +3,50 @@
 > 记录实际发生的数据处理、实测数字与产物路径。倒序，新在上。
 
 > **最新实验状态（2026-11-30）**
-> - **M1-Fix 两级解耦闯关全线突破！**（净增量 $R_o$ + 三维无特化零保底 `contact_track_gate` 覆盖含 `paper-Rf` 在内的全部引导项 + `30` 控制步缓冲 + 内外对握权重 `[0.50, 0.25, 0.25]` + 成功保持 `+15/+4` + PPO `n_steps=256, n_epochs=8, lr=2e-4, target_kl=0.03`）。
-> - **验证闸门**：单测 **42/42 OK**；`preflight_ppo_contact.py` 双手四道门禁全绿；5 条真实物理前滚轨迹严格满足 `untouched < air_guitar_rf < real_lift_15cm < real_lift_30cm` 且 `real_lift_15cm - floor_pin > +250`。
-> - **第一关（固定初态 300k，3 局）**：`exact-point` **3/3 (100%)**（离地 87 步，492.2 mm）、`soft-region` **3/3 (100%)**（离地 89 步，357.9 mm）。
-> - **第二关（标准随机初态 300k，20 留出种子）**：`paper-Rf` **20/20 (100%)**、`exact-point` **20/20 (100%)**、`soft-region` **20/20 (100%)**（三组均 **0 掉碗**，CI `[83.9%, 100.0%]`）、负对照 `no-contact-control` **0/20 (0%)**（`airborne_steps=0`）。**待人工验收 6 段 101 帧 MP4 视频后决定是否冻结奖励并推上 4090 跑 `1.5M × 3 seeds`。**
+> - **M1.5 内存层物理去穿模重构已完成，穿透彻底清零，但第一关触发 Go/No-Go 门禁（未进第二关）**：
+>   - 内存编译层（`sim/pad_contact.py`）完成 18 片 FPS-Voronoi 视觉凸分解、补齐基座碰撞盒、启用手-物/手-地/物-地原生广相与跨指自碰撞、手指伺服限幅 `3.0 N·m` / `gain=40` / `armature=0.02`；`sim/ppo_contact_env.py` 新增手指抗积分饱和（`±0.10 rad`）、`<= 4.0 mm` 穿透硬门禁与 `1280×480` 左右双视角渲染；密集奖励公式 100% 冻结未改。
+>   - **验证闸门全绿**：单测 **46/46**（`.venv-ppo`）+ **14/14**（`.venv-spider` `test_object_contact`）全过；`preflight_ppo_contact.py` 双手四道门禁全绿（8-env 吞吐 `2755 / 3118 sps`）；6 条真物理轨迹（含 `adversarial_crush`）全部通过 `<= 4.0 mm` 穿透与单调性硬断言（`real_lift_30cm` 实测离地 `341.7 mm`、手-碗穿透仅 `0.51 mm`）。
+>   - **第一关（固定初态 300k，3 局）**：穿透从 `23.9–28.5 mm` 暴降至 **`p95 = 0.00 mm`、最大 `1.47–3.29 mm`**（自穿透 `0.89–1.17 mm`、穿地 `0.00 mm`、峰值力矩 `3.00 N·m`），但两组成功率均为 **0/3**（训练期成功事件均 `0` 次），严格按 Go/No-Go 门禁停在第一关未跑第二关，待人工查验双视角 MP4 并决策下一步探索破局方案。
+
+---
+
+## 2026-11-30 星期一 · M1.5：内存层物理去穿模重构、穿透硬门禁与第一关闭环验证
+
+### 做了什么
+
+1. **内存编译层物理契约重构（`D:\ObjectCentric\sim\pad_contact.py`）**：
+   - 新增 `@lru_cache(maxsize=8)` 的 `_build_visual_convex_tiles(..., n_tiles=18)`，对 `right_visual` 网格执行 3D FPS-Voronoi 薄片凸分解并按原总质量换算等效密度，在 `MjSpec` 内存副本中替换 SPIDER 虚胖 `convex/0..8.obj`（第三方原始文件零修改）。
+   - 补齐 Allegro 5 个掌指/拇指基座碰撞盒与 Inspire 1 个拇指中节碰撞盒；清空旧 `<pair>`，统一启用手-物/手-地/物-地原生广相掩码（`margin=1.2 mm`、`solref=[0.02,1.0]`、`solimp=[0.98,0.999,0.0005,0.5,2.0]`）与跨指自碰撞显式 `<pair>`，`iterations=20, impratio=2.0`。
+   - 手腕 6 轴限幅 `±150 N`，手指执行器设 `gainprm=40, biasprm=-40/-4, forcerange=±3.0 N·m`，手指关节 `armature=0.02`。
+2. **环境抗积分饱和、穿透门禁与双视角渲染（`D:\ObjectCentric\sim\ppo_contact_env.py`）**：
+   - 修复 `_object_geom` 掩码排除 `right_object_visual`；手指伺服增加 `MAX_FINGER_CTRL_LAG_RAD = 0.10 rad` 前后双夹紧抗积分饱和；因 `margin=1.2 mm` 使接触激活界增至 `2.4 mm`，将 `PREGRASP_CLEARANCE_BY_HAND["allegro"]` 从 `0.070` 微调至 `0.075 m` 以保证 3 s 静置零接触。
+   - 新增 `_contact_penetrations_mm()` 单次遍历提取手-碗/手-手/手-地穿透深度（mm）与峰值手指力矩（N·m）；将成功与持续保持门禁收紧为 `thumb_and_other and floor_contacts==0 and ho_pen<=4.0 and self_pen<=4.0`（密集奖励公式 100% 冻结未改）。
+   - `render()` 升级为 `1280×480` 左右双视角同步拼接（左外侧 `az=140°, el=-22°` + 右内腔 `az=-40°, el=-35°`）。
+3. **测试、诊断与评估升级**：
+   - `tools/test_ppo_contact_env.py` 新增 4 项回归测试（执行器限幅/惯量/20 种子零自穿透、抗积分饱和 `<=0.10 rad`、穿透 `>4 mm` 禁成功、双视角 `1280×480` 渲染）；`tools/diagnose_ppo_grasp.py` 新增第 6 条 `adversarial_crush` 对抗死攥轨迹与 `<=4.0 mm` 穿透硬断言；`tools/train_ppo_contact.py` 新增全套穿透与力矩统计字段。
+
+### 验证闸门实测（全部 PASS）
+
+- 单元测试：`.venv-ppo` **46/46 OK**；`.venv-spider` `tools.test_object_contact` **14/14 OK**。
+- 预检门（`D:\ObjectCentric\docs\logs\ppo_contact_preflight.json`，`pass=true`）：双手 3 s 静置漂移 `4.66e-14 / 3.58e-14 mm`（零接触）；20 种子 SE(2) `p_pad` 偏移 `2.51e-13 / 1.53e-13 mm`、`R_f` 极差 `2.28e-8 / 1.65e-9`；奖励耗时 `39.4 / 39.8 µs`；8-env 吞吐 **`2754.5 / 3118.3 sps`**。
+- 6 条真物理轨迹（Allegro）：`real_lift_15cm` 离地 `193.5 mm`（`max_ho_pen=0.51 mm`）、`real_lift_30cm` 离地 `341.7 mm`（`max_ho_pen=0.51 mm`）、`adversarial_crush` 全力死攥 `max_ho_pen=1.10 mm, max_self_pen=1.57 mm, max_torque=3.0 N·m`；三组 `lift15 - floor_pin = +234.3 ~ +241.1`，全部过硬断言。
+
+### 第一关实测（固定初态 `--no-randomize-reset`，Allegro 300k，`eval_episodes=3`）与穿透前后对比
+
+| 阶段 / 奖励组 | 成功率（95% Wilson CI） | 离地步数中位（步） | 最大离地抬升（mm）中位 / 最大 | 末帧倾角（deg） | 手-碗穿透（mm）中位 / p95 / 最大 | 跨指自穿透最大（mm） | 手-地穿透最大（mm） | 峰值手指力矩（N·m） | `R_o` / `R_geom` / `R_bin` / `R_succ` / `R_total` |
+|---|---|---:|---:|---:|---|---:|---:|---:|---|
+| M1-Fix 历史参考（旧物理） | 3/3 (100%) | 87–89 | 357.9–492.2 | 136.7–155.5 | 最大 **23.9–28.5**（严重穿模） | **15.7–17.6** | **14.5** | **34–66** | 含穿模锁死借力 |
+| **M1.5 `exact-point`** | **0/3** (`0%`, `[0%, 56.1%]`) | 0.0 | 0.0 / 0.0（总抬升 `21.5`） | 26.0 | `3.29` / **`0.00`** / **`3.29`** | **0.89** | **0.00** | **3.00** | `0.286 / 0.763 / 0.505 / 0.000 / 1.554` |
+| **M1.5 `soft-region`** | **0/3** (`0%`, `[0%, 56.1%]`) | 2.0 | 16.3 / 16.3（总抬升 `16.8`） | 26.2 | `1.47` / **`0.00`** / **`1.47`** | **1.17** | **0.00** | **3.00** | `0.313 / 0.814 / 0.513 / 0.000 / 1.639` |
+
+### Go/No-Go 阻塞诊断（未跑第二关）
+
+- 穿透与力矩问题已 100% 根除，且开环 `real_lift_30cm` 证明新物理下可无穿模离地举起 `341.7 mm`；但去掉 500 N 穿模粘连借力后，从 `+75 mm` 高空靠随机探索完成「掌部降足 `-70 mm` + 拇指入碗内壁 + 对捏上提」的难度上升，两组在 300k 内 **`train_success_events = 0`**，未见过 `+15/+4` 成功信号，停在掌部仅降 `-35 mm`、拇指距目标 `33–43 mm` 撬歪碗 `26°` 蹭 `155–164` 分的次优盆地。
+
+### 产物（绝对路径，两段均为 `1280×480`、101 帧、H.264 非静帧）
+
+- `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m15_cleanphys_fixedreset_s0_steps300k\exact-point\policy_rollout.mp4`（`378.8 KB`，帧均差 `2.40`）
+- `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m15_cleanphys_fixedreset_s0_steps300k\soft-region\policy_rollout.mp4`（`362.5 KB`，帧均差 `2.18`）
 
 ---
 

@@ -327,6 +327,70 @@ class ContactEnvironmentTest(unittest.TestCase):
         for obs in observations[1:]:
             np.testing.assert_allclose(obs, observations[0], atol=0.0, rtol=0.0)
 
+    def test_compiled_physics_has_force_limits_armature_and_zero_self_penetration_on_reset(self):
+        for hand in ("inspire", "allegro"):
+            env = BowlContactEnv(hand=hand, reward_mode="soft-region", seed=0, randomize_reset=True)
+            try:
+                m = env.model
+                np.testing.assert_array_equal(m.actuator_forcelimited[6:], np.ones(m.nu - 6, dtype=int))
+                np.testing.assert_allclose(m.actuator_forcerange[6:, 0], -3.0, atol=1e-9)
+                np.testing.assert_allclose(m.actuator_forcerange[6:, 1], 3.0, atol=1e-9)
+                for jid in range(m.njnt):
+                    jname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, jid) or ""
+                    if any(tok in jname for tok in ("pos_", "rot_", "object")):
+                        continue
+                    dof = int(m.jnt_dofadr[jid])
+                    self.assertAlmostEqual(float(m.dof_armature[dof]), 0.02, delta=1e-9, msg=f"{hand}:{jname}")
+                for seed in range(20):
+                    _, info = env.reset(seed=seed)
+                    self.assertEqual(
+                        float(info["hand_self_penetration_mm"]),
+                        0.0,
+                        msg=f"{hand} seed={seed} has self penetration on reset",
+                    )
+            finally:
+                env.close()
+
+    def test_finger_ctrl_target_enforces_anti_windup_lag_bound(self):
+        env = BowlContactEnv(hand="allegro", reward_mode="soft-region", seed=0, randomize_reset=False)
+        try:
+            env.reset(seed=0)
+            ones = np.ones(env.action_space.shape, dtype=np.float32)
+            for step in range(30):
+                env.step(ones)
+                q_cur = env.data.qpos[env.actuator_joint_qpos[6:]]
+                lag = np.max(np.abs(env._ctrl_target[6:] - q_cur))
+                self.assertLessEqual(float(lag), 0.10 + 1e-6, msg=f"step={step} lag={lag}")
+        finally:
+            env.close()
+
+    def test_success_blocked_when_penetration_exceeds_clean_threshold(self):
+        for pen_tuple in ((4.5, 0.0, 0.0), (0.0, 4.5, 0.0)):
+            self.env.reset(seed=0)
+            object_adr = self.env.object_qpos_adr
+            self.env.data.qpos[object_adr + 2] += 0.15
+            self.env.data.qvel[:] = 0.0
+            self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
+            with patch.object(self.env, "_hand_object_contacts", return_value=(4, True)), \
+                 patch.object(self.env, "_floor_object_contacts", return_value=0), \
+                 patch.object(self.env, "_contact_penetrations_mm", return_value=pen_tuple):
+                _, _, _, _, info = self.env.step(
+                    np.zeros(self.env.action_space.shape, dtype=np.float32)
+                )
+            self.assertFalse(info["success"], msg=f"pen_tuple={pen_tuple}")
+            self.assertFalse(info["success_event"], msg=f"pen_tuple={pen_tuple}")
+            self.assertEqual(float(info["reward_success"]), 0.0, msg=f"pen_tuple={pen_tuple}")
+
+    def test_render_returns_dual_view_1280x480_rgb_frame(self):
+        env = BowlContactEnv(hand="allegro", reward_mode="soft-region", seed=0, render_mode="rgb_array")
+        try:
+            env.reset(seed=0)
+            frame = env.render()
+            self.assertEqual(frame.shape, (480, 1280, 3))
+            self.assertEqual(frame.dtype, np.uint8)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

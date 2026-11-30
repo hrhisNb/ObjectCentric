@@ -196,6 +196,10 @@ def reward_landscape(hand="allegro", rounds=100):
             max_airborne_mm = 0.0
             max_lift_mm = 0.0
             final_lift_mm = 0.0
+            max_ho_pen_mm = 0.0
+            max_self_pen_mm = 0.0
+            max_floor_pen_mm = 0.0
+            max_finger_torque_nm = 0.0
             success = False
             for step in range(1, rounds + 1):
                 action = step_action_fn(env, step, target_fingers_80)
@@ -207,6 +211,10 @@ def reward_landscape(hand="allegro", rounds=100):
                 rs_sum += float(info["reward_success"])
                 tot_sum += float(rew)
                 gate_sum += float(info["reward_track_gate"])
+                max_ho_pen_mm = max(max_ho_pen_mm, float(info["hand_object_penetration_mm"]))
+                max_self_pen_mm = max(max_self_pen_mm, float(info["hand_self_penetration_mm"]))
+                max_floor_pen_mm = max(max_floor_pen_mm, float(info["hand_floor_penetration_mm"]))
+                max_finger_torque_nm = max(max_finger_torque_nm, float(info["max_finger_torque_nm"]))
                 lift_mm = 1000.0 * float(info["lift_m"])
                 max_lift_mm = max(max_lift_mm, lift_mm)
                 final_lift_mm = lift_mm
@@ -229,6 +237,10 @@ def reward_landscape(hand="allegro", rounds=100):
                     "max_airborne_lift_mm": float(max_airborne_mm),
                     "max_lift_mm": float(max_lift_mm),
                     "final_lift_mm": float(final_lift_mm),
+                    "max_ho_pen_mm": float(max_ho_pen_mm),
+                    "max_self_pen_mm": float(max_self_pen_mm),
+                    "max_floor_pen_mm": float(max_floor_pen_mm),
+                    "max_finger_torque_nm": float(max_finger_torque_nm),
                     "mean_track_gate": float(gate_sum / rounds),
                     "success": bool(success),
                 }
@@ -249,7 +261,9 @@ def reward_landscape(hand="allegro", rounds=100):
             return _world_dz_action(env, -0.01)
         if step <= 24:
             return _finger_close_action(env, target_f)
-        return _world_dz_action(env, -0.001)
+        action = _world_dz_action(env, -0.001)
+        action[6:] = _finger_close_action(env, target_f)[6:]
+        return action
 
     def act_real_lift_15cm(env, step, target_f):
         if step <= 7:
@@ -259,8 +273,10 @@ def reward_landscape(hand="allegro", rounds=100):
         if step <= 30:
             return _finger_close_action(env, target_f)
         if step <= 46:
-            return _world_dz_action(env, 0.01)
-        return np.zeros(env.model.nu, dtype=np.float32)
+            action = _world_dz_action(env, 0.01)
+            action[6:] = _finger_close_action(env, target_f)[6:]
+            return action
+        return _finger_close_action(env, target_f)
 
     def act_real_lift_30cm(env, step, target_f):
         if step <= 7:
@@ -270,8 +286,20 @@ def reward_landscape(hand="allegro", rounds=100):
         if step <= 30:
             return _finger_close_action(env, target_f)
         if step <= 61:
-            return _world_dz_action(env, 0.01)
-        return np.zeros(env.model.nu, dtype=np.float32)
+            action = _world_dz_action(env, 0.01)
+            action[6:] = _finger_close_action(env, target_f)[6:]
+            return action
+        return _finger_close_action(env, target_f)
+
+    def act_adversarial_crush(env, step, target_f):
+        if step <= 7:
+            return _world_dz_action(env, -0.01)
+        action = np.zeros(env.model.nu, dtype=np.float32)
+        if step >= 15:
+            action[6:] = 1.0
+        if 31 <= step <= 61:
+            action[:3] = _world_dz_action(env, 0.01)[:3]
+        return action
 
     scenarios = {
         "untouched": rollout_policy("untouched", act_untouched),
@@ -279,7 +307,19 @@ def reward_landscape(hand="allegro", rounds=100):
         "floor_pin": rollout_policy("floor_pin", act_floor_pin),
         "real_lift_15cm": rollout_policy("real_lift_15cm", act_real_lift_15cm),
         "real_lift_30cm": rollout_policy("real_lift_30cm", act_real_lift_30cm),
+        "adversarial_crush": rollout_policy("adversarial_crush", act_adversarial_crush),
     }
+
+    for name, sc in scenarios.items():
+        phys = sc["physics"]
+        if phys["max_ho_pen_mm"] > 4.0:
+            raise AssertionError(
+                f"{name} exceeded hand-object penetration limit: {phys['max_ho_pen_mm']:.2f} mm > 4.0 mm"
+            )
+        if phys["max_self_pen_mm"] > 4.0:
+            raise AssertionError(
+                f"{name} exceeded hand-self penetration limit: {phys['max_self_pen_mm']:.2f} mm > 4.0 mm"
+            )
 
     checks = {}
     for mode in ("paper-Rf", "exact-point", "soft-region"):
