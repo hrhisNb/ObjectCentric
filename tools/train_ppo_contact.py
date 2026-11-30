@@ -100,6 +100,9 @@ def summarize_evaluation(results):
     ci_low, ci_high = wilson_ci_95(successes, total)
     max_lifts_mm = np.array([1000.0 * item["max_lift_m"] for item in results], dtype=float)
     final_lifts_mm = np.array([1000.0 * item["final_lift_m"] for item in results], dtype=float)
+    airborne_steps = np.array([item["airborne_steps"] for item in results], dtype=float)
+    max_airborne_mm = np.array([item["max_airborne_lift_mm"] for item in results], dtype=float)
+    final_tilts = np.array([item["final_tilt_deg"] for item in results], dtype=float)
     dropped = int(sum(item["success_then_dropped"] for item in results))
     return {
         "episodes": total,
@@ -109,6 +112,14 @@ def summarize_evaluation(results):
         "wilson_ci95_high": ci_high,
         "dropped_count": dropped,
         "drop_rate_among_successes": float(dropped / successes) if successes else None,
+        "airborne_steps_mean": float(np.mean(airborne_steps)) if total else 0.0,
+        "airborne_steps_median": float(np.median(airborne_steps)) if total else 0.0,
+        "max_airborne_lift_mm_mean": float(np.mean(max_airborne_mm)) if total else 0.0,
+        "max_airborne_lift_mm_median": float(np.median(max_airborne_mm)) if total else 0.0,
+        "max_airborne_lift_mm_max": float(np.max(max_airborne_mm)) if total else 0.0,
+        "final_tilt_deg_mean": float(np.mean(final_tilts)) if total else 0.0,
+        "final_tilt_deg_median": float(np.median(final_tilts)) if total else 0.0,
+        "final_tilt_deg_max": float(np.max(final_tilts)) if total else 0.0,
         "max_lift_mm_mean": float(np.mean(max_lifts_mm)) if total else 0.0,
         "max_lift_mm_median": float(np.median(max_lifts_mm)) if total else 0.0,
         "max_lift_mm_min": float(np.min(max_lifts_mm)) if total else 0.0,
@@ -140,6 +151,9 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None):
         observation, _ = env.reset(seed=seed)
         max_lift = 0.0
         final_lift = 0.0
+        airborne_steps = 0
+        max_airborne_lift_mm = 0.0
+        final_tilt_deg = 0.0
         contact_steps = 0
         control_steps = 0
         success = False
@@ -158,6 +172,10 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None):
             lift = float(info["lift_m"])
             max_lift = max(max_lift, lift)
             final_lift = lift
+            final_tilt_deg = float(info["object_tilt_deg"])
+            if int(info["floor_object_contacts"]) == 0:
+                airborne_steps += 1
+                max_airborne_lift_mm = max(max_airborne_lift_mm, 1000.0 * lift)
             contact_steps += int(info["hand_object_contacts"] > 0)
             reward_object_sum += float(info["reward_object"])
             reward_follow_sum += float(info["reward_follow"])
@@ -184,6 +202,9 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None):
                 "success_event_step": success_event_step,
                 "max_lift_m": max_lift,
                 "final_lift_m": final_lift,
+                "airborne_steps": int(airborne_steps),
+                "max_airborne_lift_mm": float(max_airborne_lift_mm),
+                "final_tilt_deg": float(final_tilt_deg),
                 "success_then_dropped": bool(
                     success
                     and post_success_min_lift is not None
@@ -210,6 +231,7 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None):
             range(len(results)),
             key=lambda index: (
                 results[index]["success"],
+                results[index]["max_airborne_lift_mm"],
                 results[index]["final_lift_m"],
                 results[index]["max_lift_m"],
             ),
@@ -322,12 +344,13 @@ def main():
         "MlpPolicy",
         venv,
         learning_rate=3e-4,
-        n_steps=128,
-        batch_size=256,
-        n_epochs=10,
-        gamma=0.95,
-        gae_lambda=0.9,
+        n_steps=512,
+        batch_size=512,
+        n_epochs=5,
+        gamma=0.98,
+        gae_lambda=0.95,
         clip_range=0.2,
+        target_kl=0.02,
         ent_coef=0.0,
         vf_coef=0.5,
         max_grad_norm=0.5,

@@ -139,6 +139,98 @@ class ContactEnvironmentTest(unittest.TestCase):
         self.assertFalse(terminated_4)
         self.assertEqual(float(fourth["reward_success"]), 0.0)
 
+    def test_success_blocked_when_object_still_touches_floor(self):
+        self.env.reset(seed=0)
+        object_adr = self.env.object_qpos_adr
+        self.env.data.qpos[object_adr + 2] += 0.15
+        self.env.data.qvel[:] = 0.0
+        self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
+        with patch.object(self.env, "_hand_object_contacts", return_value=(4, True)), \
+             patch.object(self.env, "_floor_object_contacts", return_value=1):
+            _, _, _, _, info = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+        self.assertFalse(info["success"])
+        self.assertFalse(info["success_event"])
+        self.assertEqual(float(info["reward_success"]), 0.0)
+
+    def test_success_blocked_without_opposed_thumb_and_other_contact(self):
+        self.env.reset(seed=0)
+        object_adr = self.env.object_qpos_adr
+        self.env.data.qpos[object_adr + 2] += 0.15
+        self.env.data.qvel[:] = 0.0
+        self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
+        with patch.object(self.env, "_hand_object_contacts", return_value=(2, False)), \
+             patch.object(self.env, "_floor_object_contacts", return_value=0):
+            _, _, _, _, info = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+        self.assertFalse(info["success"])
+        self.assertFalse(info["success_event"])
+        self.assertEqual(float(info["reward_success"]), 0.0)
+
+    def test_approach_buffer_holds_reference_and_interpolates_palm_for_paper_rf(self):
+        env = BowlContactEnv(
+            hand="allegro", reward_mode="paper-Rf", seed=0, randomize_reset=False
+        )
+        try:
+            env.reset(seed=0)
+            self.assertEqual(env.approach_control_steps, 15)
+            self.assertEqual(env.approach_sim_steps, 45)
+            # During first 15 control steps (45 sim steps), reference stays at pregrasp_frame
+            for ctrl_step in range(15):
+                env._sim_step = 3 * ctrl_step
+                self.assertEqual(env._reference_index(), env.pregrasp_frame)
+            env._sim_step = 45
+            self.assertEqual(env._reference_index(), env.pregrasp_frame)
+            env._sim_step = 48
+            self.assertEqual(env._reference_index(), env.pregrasp_frame + 3)
+
+            # At t=0, interpolated palm target equals reset pregrasp palm position
+            env._sim_step = 0
+            rf_t0 = env._robot_follow_reward()
+            # Joint diff is small (~0.067), palm pos error == 0 -> pos_term == 1.0, rot_term ~= 1.0
+            self.assertGreater(rf_t0, 2.08)
+            # At end of approach buffer (alpha=1.0), palm target matches raw reference_start_frame palm
+            env._sim_step = env.approach_sim_steps
+            rf_end = env._robot_follow_reward()
+            self.assertLess(rf_end, rf_t0 - 0.05)
+        finally:
+            env.close()
+
+    def test_track_gate_is_one_during_approach_and_decays_when_lagging_behind_lift(self):
+        for mode in ("soft-region", "paper-Rf"):
+            env = BowlContactEnv(
+                hand="allegro", reward_mode=mode, seed=0, randomize_reset=False
+            )
+            try:
+                env.reset(seed=0)
+                _, _, _, _, info_early = env.step(
+                    np.zeros(env.action_space.shape, dtype=np.float32)
+                )
+                self.assertAlmostEqual(float(info_early["reward_track_gate"]), 1.0, delta=1e-9)
+
+                # Jump to late phase where reference bowl is lifted ~31 cm while real bowl sits on floor
+                env._sim_step = 240
+                with patch.object(env, "_hand_object_contacts", return_value=(4, True)):
+                    _, _, _, _, info_late = env.step(
+                        np.zeros(env.action_space.shape, dtype=np.float32)
+                    )
+                gate = float(info_late["reward_track_gate"])
+                self.assertLess(gate, 0.55)
+                self.assertGreater(gate, 0.30)
+                self.assertAlmostEqual(float(info_late["reward_contact_binary"]), gate, delta=1e-6)
+            finally:
+                env.close()
+
+    def test_step_exposes_object_tilt_deg(self):
+        self.env.reset(seed=0)
+        _, _, _, _, info_flat = self.env.step(
+            np.zeros(self.env.action_space.shape, dtype=np.float32)
+        )
+        self.assertIn("object_tilt_deg", info_flat)
+        self.assertLess(float(info_flat["object_tilt_deg"]), 5.0)
+
     def test_reset_uses_nearby_clean_pregrasp_and_pregrasp_time_origin(self):
         _, info = self.env.reset(seed=0)
         position, rotation = self.env._current_object_pose()

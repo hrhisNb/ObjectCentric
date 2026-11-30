@@ -2,10 +2,78 @@
 
 > 记录实际发生的数据处理、实测数字与产物路径。倒序，新在上。
 
-> **最新实验状态（2026-11-29）**
-> - **阶段 1（Task 1，已目视验收通过）**：修复 `024_bowl` 薄壁凹面法向翻转与跨壁采样，三指反侧壁占比均 **0.0%**，`thumb` 内壁法向 `-dot=0.9627`。
-> - **阶段 2（Task 2，已门禁验收通过）**：重写 `_apply_planar_hand` 为世界系精确刚体 SE(2) 解析反求；补齐闭环观测至 `2*nu + 28` 维（Inspire 64 / Allegro 72，新增 `qvel` + 碗系掌部 6D 位姿 + 三指 `p_pad` 碗系坐标）；新版预检门四道门禁全绿（单测 **33/33**，20 种子 `p_pad` 偏移 `< 1.8e-13 mm`、`R_f` 极差 `< 3.2e-7`，奖励耗时 `42.9–43.6 µs`，8-env 吞吐 `2648–3284 sps`）。
-> - 下一步：阶段 3（Task 3，关闭 `R_smooth` + `+10/+0.5` 持续保持成功奖励 + 20 种子评估 + Allegro 300k 四组闭环验证）。
+> **最新实验状态（2026-11-30）**
+> - **M0 完成**：初始化本地 Git 仓库（基线 commit `84c4e12`）；补齐 `WORK_LOG.md` 与 `research.md`（同步 2026-11-23 撞车审计）；收紧成功判据为 `thumb_and_other and floor_contacts == 0` 并在评估中新增 `airborne_steps` / `max_airborne_lift_mm` / `final_tilt_deg`。
+> - **M1（接近缓冲 0.45 s + 双尺度 $R_o$ + 接触跟踪门控 + PPO 超参修正）**：单测 **41/41** 与新版预检门全绿；反事实奖励景观满足档位 1 ≪ 档位 2 ≪ 档位 3。
+> - **Allegro M1 300k 四组 20 种子评估**：触发 Go/No-Go 边界，四组成功率均为 **0/20**（`exact-point` 最大离地抬升中位/最大 `0.0 / 2.84 mm`，`soft-region` `2.10 / 4.50 mm`）。PPO 优化已稳定（`approx_kl ≈ 0.020–0.023`、`EV = 0.977–0.994`），`seed=10000` 逐 10 步轨迹已定位新物理断点（见下方详细诊断），**未扩训 1M、未动 Inspire，待人工视频验收与决策**。
+
+---
+
+## 2026-11-30 星期一 · M0 基建补账 + M1（方案 1A）Allegro 300k 闭环验证与断点诊断
+
+### 做了什么
+
+1. **M0.1–M0.3**：初始化本地 Git 仓库（`.gitignore` + 基线 commit `84c4e12`）；补录 `ppo_contact_allegro_geomfix_s0_steps300k` 伪抬升复核；修订 `research.md` §3.1.4 / §3.2 / §4；收紧 `sim/ppo_contact_env.py` 成功判据为 `thumb_and_other and floor_contacts == 0`；在 `tools/train_ppo_contact.py` 评估中新增 `airborne_steps`、`max_airborne_lift_mm`、`final_tilt_deg`。
+2. **M1.1–M1.3**：新增 `approach_control_steps = 15`（0.45 s）参考时钟缓冲与 `paper-Rf` 掌部位置线性插值；升级 `object_follow_reward` 为双尺度 $R_o = (0.5e^{-2d}+0.5e^{-12d})(1+e^{-2\theta})$；新增无任务特化门控 `contact_track_gate`（`ref_lift > 0.02 m` 时 `0.3 + 0.7*exp(-5*z_lag)`）；统一 PPO 超参为 `n_steps=512, batch_size=512, n_epochs=5, gamma=0.98, gae_lambda=0.95, target_kl=0.02`。
+3. **验证闸门**：单测 **41/41 OK**；`tools/preflight_ppo_contact.py` 四道门禁全绿（Inspire / Allegro 20 种子 `p_pad` 偏移 `1.79e-13 / 1.58e-13 mm`、`R_f` 极差 `3.19e-7 / 1.65e-9`、奖励耗时 `42.3 / 43.2 µs`、8-env 吞吐 `3150 / 3421 sps`）；反事实 100 步总分（档位 1→2→3）：`paper-Rf` `336.1→433.7→549.0`、`exact/soft` `272.4→381.7→539.0`、`no-contact` `81.4→162.6→239.0`。
+4. **M1.4 训练与评估**：在 Allegro 上运行四组 × `300,000` 步（`n_envs=8, seed=0, eval_episodes=20`），输出至 `D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1_buffer_gate_s0_steps300k\<reward-mode>\`。
+
+### 实测结果（20 种子评估，`n_envs=8, seed=0`）
+
+| 奖励组 | 成功率（95% Wilson CI） | 离地步数中位（步） | 最大离地抬升（mm）中位 / 最大 | 末帧倾角（deg）中位 / 最大 | `R_o` | `R_f` | `R_geom` | `R_bin` | `R_succ` | `R_total` | `approx_kl`（均/末） | `clip_frac`（均/末） | 训练成功事件 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `paper-Rf` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 0.0 | 0.00 / 0.00 | 2.22 / 2.23 | 0.814 | 1.864 | 0.000 | 0.000 | 0.000 | 2.677 | 0.020 / 0.017 | 0.188 / 0.190 | 0 |
+| `exact-point` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 0.0 | 0.00 / 2.84 | 18.80 / 29.31 | 0.835 | 0.000 | 0.785 | 0.567 | 0.000 | 2.188 | 0.023 / 0.028 | 0.217 / 0.284 | 3 |
+| `soft-region` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 0.5 | 2.10 / 4.50 | 17.08 / 30.74 | 0.824 | 0.000 | 0.810 | 0.557 | 0.000 | 2.191 | 0.022 / 0.027 | 0.215 / 0.272 | 1 |
+| `no-contact-control` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 0.0 | 0.00 / 0.00 | 2.22 / 2.23 | 0.814 | 0.000 | 0.000 | 0.000 | 0.000 | 0.814 | 0.021 / 0.029 | 0.204 / 0.262 | 0 |
+
+### Go/No-Go 断点诊断（`seed=10000` 逐 10 步物理轨迹）
+
+- **PPO 优化已正常**：四组 `approx_kl ≈ 0.020–0.023`、`clip_fraction ≈ 0.19–0.22`、`explained_variance = 0.977–0.994`，排除了过更新与价值拟合问题。
+- **接触组新断点（未形成真实对捏即提前吃满 `R_bin`，且门控下限 `0.45` + 双尺度静止 `R_o=0.814` 仍留有贴地套利空间）**：
+  - `exact-point` / `soft-region` 在第 10 步成功下降 `-64 mm` 触碗，但第 20–50 步仅中指近目标（`d_middle = 0.3–21.7 mm`），**拇指与食指指腹距真实对捏目标仍差 `44–82 mm`**（`soft-region` 拇指法向对齐仅 `0.36–0.47`），却因 `thumb_and_other` 不检查接触位置/方向而全程拿满 `R_bin`；未形成对捏力闭合，上提时仅将碗掀歪（`exact-point` 第 30–40 步 `tilt=55°`、`fCon=5`）随即复压桌面（末帧 `palm_dZ = -71.1 / -115.1 mm`）。
+  - `paper-Rf` 放弃前 15 步下探，第 10 步即上抬 `palm_dZ = +29.5 mm`、全程 `hCon=0` 凌空跟踪参考手掌，靠 `R_f (1.864) + 静止 R_o (0.814) = 2.677/步` 躺赢。
+
+### 产物（绝对路径，四段 MP4 均已验为 101 帧 H.264 非静帧）
+
+- 实验总目录：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1_buffer_gate_s0_steps300k`
+- `paper-Rf`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1_buffer_gate_s0_steps300k\paper-Rf\policy_rollout.mp4`（seed `10010`，101 帧，`h264`，`78.0 KB`，帧均差 `0.67`）
+- `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1_buffer_gate_s0_steps300k\exact-point\policy_rollout.mp4`（seed `10010`，101 帧，`h264`，`153.4 KB`，帧均差 `1.47`）
+- `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1_buffer_gate_s0_steps300k\soft-region\policy_rollout.mp4`（seed `10016`，101 帧，`h264`，`131.4 KB`，帧均差 `1.20`）
+- `no-contact-control`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1_buffer_gate_s0_steps300k\no-contact-control\policy_rollout.mp4`（seed `10010`，101 帧，`h264`，`71.2 KB`，帧均差 `0.99`）
+- 预检门报告：`D:\ObjectCentric\docs\logs\ppo_contact_preflight.json`
+
+---
+
+## 2026-11-29 星期日 · 阶段 3（补录）：Allegro 300k × 20 种子四组闭环验证与伪抬升复核
+
+### 做了什么
+
+1. 锁定阶段 3 干净奖励协议：关闭 `R_smooth`（`0.0`），保持固定 100 控制步不早终止，成功奖励改为首次达成 `+10.0` + 持续保持 `+0.5/步`。
+2. 扩充 `tools/train_ppo_contact.py` 评估集至 `20` 个留出随机种子（`10000..10019`），新增 95% Wilson CI、抬升分布与分项每步奖励汇总，并单次重放导出完整 101 帧 H.264 MP4。
+3. 仅在 Allegro 上运行四组 × `300,000` 步（`n_envs=8, seed=0`），输出至独立目录 `D:\ObjectCentric\data\experiments\ppo_contact_allegro_geomfix_s0_steps300k\<reward-mode>\`。
+
+### 实测结果（20 种子评估，`n_envs=8, seed=0`）
+
+| 奖励组 | 成功率（95% Wilson CI） | 最大抬升（mm）均值 / 中位 `[min, max]` | 末帧抬升（mm）均值 / 中位 `[min, max]` | `R_o` | `R_f` | `R_geom` | `R_bin` | `R_succ` | `R_total`（/步） | 训练期成功事件 |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `paper-Rf` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 5.23 / 5.25 `[4.26, 7.07]` | -2.90 / -2.81 `[-3.62, -2.49]` | 0.279 | 1.739 | 0.000 | 0.967 | 0.000 | 2.985 | 6 |
+| `exact-point` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 30.19 / 30.21 `[25.97, 32.51]` | 29.88 / 30.21 `[25.37, 32.51]` | 0.263 | 0.000 | 1.571 | 0.947 | 0.000 | 2.781 | 21 |
+| `soft-region` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 13.63 / 12.84 `[10.98, 20.40]` | -0.66 / -1.93 `[-3.17, 15.29]` | 0.266 | 0.000 | 1.621 | 0.949 | 0.000 | 2.835 | 6 |
+| `no-contact-control` | **0/20** (`0.0%`, `[0.0%, 16.1%]`) | 0.01 / 0.01 `[0.01, 0.01]` | -0.00 / -0.00 `[-0.00, 0.01]` | 0.280 | 0.000 | 0.000 | 0.000 | 0.000 | 0.280 | 0 |
+
+### 复核发现与根因诊断
+
+- **伪抬升假象核实**：`exact-point` 看似 `30.2 mm` 的中位质心抬升并非真正离地抓取，复核确认实为碗体侧翻 **`71.7°`** 立在地面（`airborne_steps = 0/100`、`final_floor_con = 3`、`palm_dz = -133.9 mm`）。
+- **四组集体锁死“按碗贴地”根因**：
+  1. Allegro 初始掌部额外抬高 `+70 mm`（下探合拢需 `10–15` 步），而参考时钟从 `t=0` 立刻起算，手未抓稳参考碗已飞升至 `+124–313 mm`；
+  2. $R_o = \exp(-10 d)$ 落入指数尾部（多抬 1 cm 仅增 `+0.0068/步`），而贴地按碗可无风险拿 `R_geom + R_bin ≈ 2.6/步`，使贴地局部最优严格压倒抬升；
+  3. PPO `n_steps=128`（1024 buffer）配 `n_epochs=10` 引发过更新（`approx_kl=0.055–0.071`、`clip_fraction=0.40–0.50`），且 `gamma=0.95` 视野偏短。
+
+### 产物（绝对路径）
+
+- 实验总目录：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_geomfix_s0_steps300k`
+- 四段 101 帧 H.264 视频：`paper-Rf/policy_rollout.mp4`、`exact-point/policy_rollout.mp4`、`soft-region/policy_rollout.mp4`、`no-contact-control/policy_rollout.mp4`（均位于上述目录下）
 
 ---
 

@@ -12,6 +12,7 @@ from sim.ppo_contact_rewards import (
     build_observation,
     contact_reward,
     contact_terms,
+    contact_track_gate,
     object_follow_reward,
     sample_patch,
 )
@@ -143,14 +144,30 @@ class ObjectFollowRewardTest(unittest.TestCase):
         )
         self.assertAlmostEqual(reward, 2.0, delta=1e-9)
 
-    def test_position_error_of_ten_centimetres_strongly_penalized(self):
+    def test_position_error_of_ten_centimetres_uses_dual_scale_decay(self):
         reward = object_follow_reward(
             np.array([0.1, 0.0, 0.0]),
             self.identity,
             self.origin,
             self.identity,
         )
-        self.assertAlmostEqual(reward, 2.0 * np.exp(-1.0), delta=1e-9)
+        expected = 2.0 * (0.5 * np.exp(-0.2) + 0.5 * np.exp(-1.2))
+        self.assertAlmostEqual(reward, expected, delta=1e-9)
+
+    def test_far_distance_30cm_keeps_usable_gradient(self):
+        r_30 = object_follow_reward(
+            np.array([0.0, 0.0, 0.0]),
+            self.identity,
+            np.array([0.0, 0.0, 0.30]),
+            self.identity,
+        )
+        r_29 = object_follow_reward(
+            np.array([0.0, 0.0, 0.01]),
+            self.identity,
+            np.array([0.0, 0.0, 0.30]),
+            self.identity,
+        )
+        self.assertGreater(r_29 - r_30, 0.010)
 
     def test_orientation_term_is_bounded_and_multiplicative(self):
         angle = 0.5
@@ -159,6 +176,19 @@ class ObjectFollowRewardTest(unittest.TestCase):
             self.origin, rotation, self.origin, self.identity
         )
         self.assertAlmostEqual(reward, 1.0 + np.exp(-1.0), delta=1e-9)
+
+
+class ContactTrackGateTest(unittest.TestCase):
+    def test_approach_phase_stays_unity(self):
+        self.assertEqual(contact_track_gate(0.0, 0.15), 1.0)
+        self.assertEqual(contact_track_gate(0.02, 0.25), 1.0)
+
+    def test_lift_phase_decays_with_positive_lag_only(self):
+        self.assertAlmostEqual(contact_track_gate(0.10, 0.0), 1.0, delta=1e-12)
+        self.assertAlmostEqual(contact_track_gate(0.10, -0.05), 1.0, delta=1e-12)
+        expected = 0.3 + 0.7 * np.exp(-5.0 * 0.30)
+        self.assertAlmostEqual(contact_track_gate(0.30, 0.30), expected, delta=1e-12)
+        self.assertGreater(contact_track_gate(0.30, 0.30), 0.3)
 
 
 class ActionSmoothnessTest(unittest.TestCase):

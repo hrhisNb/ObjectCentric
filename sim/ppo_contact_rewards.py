@@ -122,25 +122,37 @@ def contact_terms(reward_mode, geometry_reward, thumb_and_other):
     raise ValueError(f"Unknown reward mode: {reward_mode}")
 
 
+def contact_track_gate(ref_lift_m, z_lag_m):
+    if float(ref_lift_m) <= 0.02:
+        return 1.0
+    lag = max(0.0, float(z_lag_m))
+    return float(0.3 + 0.7 * math.exp(-5.0 * lag))
+
+
 def object_follow_reward(
     current_position,
     current_rotation,
     target_position,
     target_rotation,
-    position_scale=10.0,
+    broad_position_scale=2.0,
+    narrow_position_scale=12.0,
     orientation_scale=2.0,
 ):
-    position_term = np.exp(
-        -float(position_scale)
-        * np.linalg.norm(np.asarray(current_position) - np.asarray(target_position))
+    distance = float(
+        np.linalg.norm(np.asarray(current_position) - np.asarray(target_position))
     )
-    rotation_error = np.linalg.norm(
-        Rotation.from_matrix(
-            np.asarray(target_rotation).T @ np.asarray(current_rotation)
-        ).as_rotvec()
+    position_term = 0.5 * math.exp(-float(broad_position_scale) * distance) + 0.5 * math.exp(
+        -float(narrow_position_scale) * distance
+    )
+    rotation_error = float(
+        np.linalg.norm(
+            Rotation.from_matrix(
+                np.asarray(target_rotation).T @ np.asarray(current_rotation)
+            ).as_rotvec()
+        )
     )
     return float(
-        position_term * (1.0 + np.exp(-float(orientation_scale) * rotation_error))
+        position_term * (1.0 + math.exp(-float(orientation_scale) * rotation_error))
     )
 
 

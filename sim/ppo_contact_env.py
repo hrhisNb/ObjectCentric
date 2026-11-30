@@ -17,6 +17,7 @@ from sim.ppo_contact_rewards import (
     build_observation,
     contact_reward,
     contact_terms,
+    contact_track_gate,
     object_follow_reward,
     sample_patch,
 )
@@ -102,6 +103,7 @@ class BowlContactEnv(gym.Env):
         patch_points=96,
         randomize_reset=True,
         render_mode=None,
+        approach_control_steps=15,
     ):
         super().__init__()
         if hand not in ("inspire", "allegro"):
@@ -115,6 +117,8 @@ class BowlContactEnv(gym.Env):
         self.render_mode = render_mode
         self.control_repeat = int(control_repeat)
         self.episode_seconds = float(episode_seconds)
+        self.approach_control_steps = int(approach_control_steps)
+        self.approach_sim_steps = self.approach_control_steps * self.control_repeat
 
         built = build_pad_model(SCENE_TEMPLATE.as_posix().format(hand=hand), hand)
         self.scene_path = Path(SCENE_TEMPLATE.as_posix().format(hand=hand))
@@ -311,6 +315,7 @@ class BowlContactEnv(gym.Env):
         if self._hand_object_contacts()[0] != 0:
             raise RuntimeError("Bowl contacted the pre-grasp hand while settling")
         self._pre_grasp_q = self.data.qpos.copy()
+        self._canonical_pregrasp_palm_position = self.data.site_xpos[self.palm_site_id].copy()
         self._pre_grasp_lift = self.pregrasp_clearance
         self._rest_object_position = self.data.qpos[
             self.object_qpos_adr:self.object_qpos_adr + 3
@@ -460,8 +465,9 @@ class BowlContactEnv(gym.Env):
         return self._observation(), info
 
     def _reference_index(self):
+        effective_sim_step = max(0, self._sim_step - self.approach_sim_steps)
         return min(
-            self.reference_start_frame + self._sim_step,
+            self.reference_start_frame + effective_sim_step,
             len(self._ref_q_episode) - 1,
         )
 
@@ -514,11 +520,21 @@ class BowlContactEnv(gym.Env):
         joint_term = 1.0 - np.tanh(np.linalg.norm(q - q_ref))
         current_position = self.data.site_xpos[self.palm_site_id]
         current_rotation = self.data.site_xmat[self.palm_site_id].reshape(3, 3)
-        ref_position = self.palm_reference_position[idx]
+        raw_ref_position = self.palm_reference_position[idx]
+        if self._sim_step < self.approach_sim_steps:
+            alpha = min(
+                1.0, float(self._sim_step) / float(max(1, self.approach_sim_steps))
+            )
+            canonical_ref_position = (
+                (1.0 - alpha) * self._canonical_pregrasp_palm_position
+                + alpha * raw_ref_position
+            )
+        else:
+            canonical_ref_position = raw_ref_position
         ref_rotation = self.palm_reference_rotation[idx]
         ref_position = (
             self._episode_origin_position
-            + (_yaw_matrix(self._episode_yaw) @ (ref_position - self._rest_object_position))
+            + (_yaw_matrix(self._episode_yaw) @ (canonical_ref_position - self._rest_object_position))
         )
         ref_rotation = _yaw_matrix(self._episode_yaw) @ ref_rotation
         position_term = 1.0 - np.tanh(np.linalg.norm(current_position - ref_position))
@@ -551,16 +567,22 @@ class BowlContactEnv(gym.Env):
             self._sim_step / max(1, self.max_sim_steps - 1),
         )
 
-    def _episode_info(self, hand_contacts=None, soft_reward=None):
+    def _episode_info(self, hand_contacts=None, soft_reward=None, floor_contacts=None, object_rotation=None):
         if hand_contacts is None:
             hand_contacts, _ = self._hand_object_contacts()
+        if floor_contacts is None:
+            floor_contacts = self._floor_object_contacts()
         if soft_reward is None:
             soft_reward = self._contact_reward().reward
+        if object_rotation is None:
+            object_rotation = self.data.xmat[self.object_body_id].reshape(3, 3)
         lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
+        tilt_deg = float(np.degrees(np.arccos(np.clip(object_rotation[2, 2], -1.0, 1.0))))
         return {
             "hand_object_contacts": int(hand_contacts),
-            "floor_object_contacts": int(self._floor_object_contacts()),
+            "floor_object_contacts": int(floor_contacts),
             "lift_m": lift,
+            "object_tilt_deg": tilt_deg,
             "progress": self._sim_step / max(1, self.max_sim_steps - 1),
             "soft_contact_reward": float(soft_reward),
             "success": bool(self._success),
@@ -582,18 +604,30 @@ class BowlContactEnv(gym.Env):
         self._control_step += 1
 
         object_position, object_rotation = self._current_object_pose()
-        odom = self._object_follow_reward(object_position, object_rotation)
+        target_position, target_rotation, _ = self._reference_pose()
+        odom = object_follow_reward(
+            object_position, object_rotation, target_position, target_rotation
+        )
         hand_contacts, thumb_and_other = self._hand_object_contacts()
+        floor_contacts = self._floor_object_contacts()
         contact_result = self._contact_reward(object_position, object_rotation)
         lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
+
+        ref_lift = float(target_position[2] - self._episode_initial_z)
+        z_lag = max(0.0, float(target_position[2] - object_position[2]))
+        track_gate = contact_track_gate(ref_lift, z_lag)
 
         geometry_term, binary_term = contact_terms(
             self.reward_mode, contact_result.reward, thumb_and_other
         )
+        geometry_term *= track_gate
+        binary_term *= track_gate
         contact_term = geometry_term + binary_term
         follow_term = self._robot_follow_reward() if self.reward_mode == "paper-Rf" else 0.0
+
+        airborne_opposed = bool(thumb_and_other) and (floor_contacts == 0)
         self._success = self._success_tracker.update(
-            lift, hand_contacts > 0, self.control_dt
+            lift, airborne_opposed, self.control_dt
         )
         success_event = bool(self._success and not self._success_awarded)
         if success_event:
@@ -602,7 +636,7 @@ class BowlContactEnv(gym.Env):
         elif (
             self._success
             and lift >= self._success_tracker.lift_threshold_m
-            and hand_contacts > 0
+            and airborne_opposed
         ):
             success_reward = 0.5
         else:
@@ -611,7 +645,12 @@ class BowlContactEnv(gym.Env):
 
         terminated = False
         truncated = bool(self._control_step >= self.max_control_steps)
-        info = self._episode_info(hand_contacts, geometry_term)
+        info = self._episode_info(
+            hand_contacts,
+            geometry_term,
+            floor_contacts=floor_contacts,
+            object_rotation=object_rotation,
+        )
         info.update(
             {
                 "reward_follow": float(follow_term),
@@ -619,6 +658,7 @@ class BowlContactEnv(gym.Env):
                 "reward_contact": float(contact_term),
                 "reward_contact_geometry": float(geometry_term),
                 "reward_contact_binary": float(binary_term),
+                "reward_track_gate": float(track_gate),
                 "reward_smooth": float(smooth_term),
                 "reward_success": float(success_reward),
                 "reward_total": float(reward),
