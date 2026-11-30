@@ -113,6 +113,18 @@ class ContactRewardTest(unittest.TestCase):
             np.linalg.norm(self.patch.normals, axis=1), 1.0, atol=1e-9
         )
 
+    def test_thumb_carries_half_weight_and_outer_fingers_quarter_each(self):
+        far = [0.0, 0.0, 0.20]
+        near = [0.0, 0.0, 0.0005]
+        good_n = [0.0, 0.0, -1.0]
+        bad_n = [0.0, 0.0, 1.0]
+        base = self.evaluate([far, far, far], [bad_n, bad_n, bad_n]).reward
+        thumb_only = self.evaluate([near, far, far], [good_n, bad_n, bad_n]).reward
+        index_only = self.evaluate([far, near, far], [bad_n, good_n, bad_n]).reward
+        middle_only = self.evaluate([far, far, near], [bad_n, bad_n, good_n]).reward
+        self.assertAlmostEqual(index_only, middle_only, delta=1e-6)
+        self.assertAlmostEqual(thumb_only - base, 2.0 * (index_only - base), delta=1e-4)
+
 
 class ContactTermsTest(unittest.TestCase):
     def test_only_paper_uses_follow_reward_and_all_contact_modes_keep_binary(self):
@@ -144,38 +156,67 @@ class ObjectFollowRewardTest(unittest.TestCase):
         )
         self.assertAlmostEqual(reward, 2.0, delta=1e-9)
 
-    def test_position_error_of_ten_centimetres_uses_dual_scale_decay(self):
+    def test_position_error_of_ten_centimetres_uses_base_kernel(self):
         reward = object_follow_reward(
             np.array([0.1, 0.0, 0.0]),
             self.identity,
             self.origin,
             self.identity,
         )
-        expected = 2.0 * (0.5 * np.exp(-0.2) + 0.5 * np.exp(-1.2))
+        expected = 1.5 * np.exp(-0.4) + 0.5
         self.assertAlmostEqual(reward, expected, delta=1e-9)
 
-    def test_far_distance_30cm_keeps_usable_gradient(self):
-        r_30 = object_follow_reward(
-            np.array([0.0, 0.0, 0.0]),
-            self.identity,
-            np.array([0.0, 0.0, 0.30]),
-            self.identity,
-        )
-        r_29 = object_follow_reward(
-            np.array([0.0, 0.0, 0.01]),
-            self.identity,
-            np.array([0.0, 0.0, 0.30]),
-            self.identity,
-        )
-        self.assertGreater(r_29 - r_30, 0.010)
-
-    def test_orientation_term_is_bounded_and_multiplicative(self):
+    def test_orientation_term_is_additive_and_bounded(self):
         angle = 0.5
         rotation = Rotation.from_rotvec([0.0, 0.0, angle]).as_matrix()
         reward = object_follow_reward(
             self.origin, rotation, self.origin, self.identity
         )
-        self.assertAlmostEqual(reward, 1.0 + np.exp(-1.0), delta=1e-9)
+        self.assertAlmostEqual(reward, 1.5 + 0.5 * np.exp(-1.0), delta=1e-9)
+
+    def test_net_gain_is_zero_when_static_and_positive_when_tracking(self):
+        target = np.array([0.0, 0.0, 0.30])
+        static_r = object_follow_reward(
+            self.origin,
+            self.identity,
+            target,
+            self.identity,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertEqual(static_r, 0.0)
+
+        worse_r = object_follow_reward(
+            np.array([0.0, 0.0, -0.02]),
+            self.identity,
+            target,
+            self.identity,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertEqual(worse_r, 0.0)
+
+        lifted_r = object_follow_reward(
+            np.array([0.0, 0.0, 0.15]),
+            self.identity,
+            target,
+            self.identity,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertGreater(lifted_r, 0.5)
+        self.assertLessEqual(lifted_r, 2.0)
+
+        oracle_r = object_follow_reward(
+            target,
+            self.identity,
+            target,
+            self.identity,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertGreater(oracle_r, lifted_r)
+        self.assertLessEqual(oracle_r, 2.0)
 
 
 class ContactTrackGateTest(unittest.TestCase):
@@ -183,12 +224,12 @@ class ContactTrackGateTest(unittest.TestCase):
         self.assertEqual(contact_track_gate(0.0, 0.15), 1.0)
         self.assertEqual(contact_track_gate(0.02, 0.25), 1.0)
 
-    def test_lift_phase_decays_with_positive_lag_only(self):
+    def test_lift_phase_uses_3d_error_with_3cm_deadband_and_zero_floor(self):
         self.assertAlmostEqual(contact_track_gate(0.10, 0.0), 1.0, delta=1e-12)
-        self.assertAlmostEqual(contact_track_gate(0.10, -0.05), 1.0, delta=1e-12)
-        expected = 0.3 + 0.7 * np.exp(-5.0 * 0.30)
+        self.assertAlmostEqual(contact_track_gate(0.10, 0.03), 1.0, delta=1e-12)
+        expected = np.exp(-8.0 * (0.30 - 0.03))
         self.assertAlmostEqual(contact_track_gate(0.30, 0.30), expected, delta=1e-12)
-        self.assertGreater(contact_track_gate(0.30, 0.30), 0.3)
+        self.assertLess(contact_track_gate(0.30, 0.30), 0.15)
 
 
 class ActionSmoothnessTest(unittest.TestCase):

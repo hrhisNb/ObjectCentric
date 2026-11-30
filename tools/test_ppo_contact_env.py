@@ -122,12 +122,12 @@ class ContactEnvironmentTest(unittest.TestCase):
         self.assertTrue(first["success_event"])
         self.assertTrue(first["success"])
         self.assertFalse(terminated_1)
-        self.assertAlmostEqual(float(first["reward_success"]), 10.0)
+        self.assertAlmostEqual(float(first["reward_success"]), 15.0)
 
         self.assertFalse(second["success_event"])
         self.assertTrue(second["success"])
         self.assertFalse(terminated_2)
-        self.assertAlmostEqual(float(second["reward_success"]), 0.5)
+        self.assertAlmostEqual(float(second["reward_success"]), 4.0)
 
         self.assertFalse(third["success_event"])
         self.assertTrue(third["success"])
@@ -175,21 +175,20 @@ class ContactEnvironmentTest(unittest.TestCase):
         )
         try:
             env.reset(seed=0)
-            self.assertEqual(env.approach_control_steps, 15)
-            self.assertEqual(env.approach_sim_steps, 45)
-            # During first 15 control steps (45 sim steps), reference stays at pregrasp_frame
-            for ctrl_step in range(15):
+            self.assertEqual(env.approach_control_steps, 30)
+            self.assertEqual(env.approach_sim_steps, 90)
+            # During first 30 control steps (90 sim steps), reference stays at pregrasp_frame
+            for ctrl_step in range(30):
                 env._sim_step = 3 * ctrl_step
                 self.assertEqual(env._reference_index(), env.pregrasp_frame)
-            env._sim_step = 45
+            env._sim_step = 90
             self.assertEqual(env._reference_index(), env.pregrasp_frame)
-            env._sim_step = 48
+            env._sim_step = 93
             self.assertEqual(env._reference_index(), env.pregrasp_frame + 3)
 
             # At t=0, interpolated palm target equals reset pregrasp palm position
             env._sim_step = 0
             rf_t0 = env._robot_follow_reward()
-            # Joint diff is small (~0.067), palm pos error == 0 -> pos_term == 1.0, rot_term ~= 1.0
             self.assertGreater(rf_t0, 2.08)
             # At end of approach buffer (alpha=1.0), palm target matches raw reference_start_frame palm
             env._sim_step = env.approach_sim_steps
@@ -198,7 +197,7 @@ class ContactEnvironmentTest(unittest.TestCase):
         finally:
             env.close()
 
-    def test_track_gate_is_one_during_approach_and_decays_when_lagging_behind_lift(self):
+    def test_track_gate_is_one_during_approach_and_decays_all_guidance_terms_including_paper_rf(self):
         for mode in ("soft-region", "paper-Rf"):
             env = BowlContactEnv(
                 hand="allegro", reward_mode=mode, seed=0, randomize_reset=False
@@ -209,6 +208,7 @@ class ContactEnvironmentTest(unittest.TestCase):
                     np.zeros(env.action_space.shape, dtype=np.float32)
                 )
                 self.assertAlmostEqual(float(info_early["reward_track_gate"]), 1.0, delta=1e-9)
+                self.assertLess(float(info_early["reward_object"]), 1e-4)
 
                 # Jump to late phase where reference bowl is lifted ~31 cm while real bowl sits on floor
                 env._sim_step = 240
@@ -217,9 +217,12 @@ class ContactEnvironmentTest(unittest.TestCase):
                         np.zeros(env.action_space.shape, dtype=np.float32)
                     )
                 gate = float(info_late["reward_track_gate"])
-                self.assertLess(gate, 0.55)
-                self.assertGreater(gate, 0.30)
+                self.assertLess(gate, 0.15)
                 self.assertAlmostEqual(float(info_late["reward_contact_binary"]), gate, delta=1e-6)
+                self.assertLess(float(info_late["reward_object"]), 1e-3)
+                if mode == "paper-Rf":
+                    expected_follow = env._robot_follow_reward() * gate
+                    self.assertAlmostEqual(float(info_late["reward_follow"]), expected_follow, delta=1e-6)
             finally:
                 env.close()
 

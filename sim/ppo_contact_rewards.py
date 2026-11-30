@@ -104,8 +104,9 @@ def contact_reward(pad_points, pad_normals, patch_points, patch_normals):
         distances[finger] = distance
         alignments[finger] = alignment
         per_finger[finger] = broad + near * alignment
+    finger_weights = np.array([0.50, 0.25, 0.25], dtype=float)
     return ContactRewardResult(
-        reward=2.0 * float(np.mean(per_finger)),
+        reward=2.0 * float(np.dot(finger_weights, per_finger)),
         distances=distances,
         alignments=alignments,
     )
@@ -122,11 +123,24 @@ def contact_terms(reward_mode, geometry_reward, thumb_and_other):
     raise ValueError(f"Unknown reward mode: {reward_mode}")
 
 
-def contact_track_gate(ref_lift_m, z_lag_m):
-    if float(ref_lift_m) <= 0.02:
+def contact_track_gate(ref_displacement_m, pos_error_m):
+    if float(ref_displacement_m) <= 0.02:
         return 1.0
-    lag = max(0.0, float(z_lag_m))
-    return float(0.3 + 0.7 * math.exp(-5.0 * lag))
+    return float(math.exp(-8.0 * max(0.0, float(pos_error_m) - 0.03)))
+
+
+def _base_object_score(position, rotation, target_position, target_rotation):
+    distance = float(
+        np.linalg.norm(np.asarray(position) - np.asarray(target_position))
+    )
+    rotation_error = float(
+        np.linalg.norm(
+            Rotation.from_matrix(
+                np.asarray(target_rotation).T @ np.asarray(rotation)
+            ).as_rotvec()
+        )
+    )
+    return float(1.5 * math.exp(-4.0 * distance) + 0.5 * math.exp(-2.0 * rotation_error))
 
 
 def object_follow_reward(
@@ -134,26 +148,18 @@ def object_follow_reward(
     current_rotation,
     target_position,
     target_rotation,
-    broad_position_scale=2.0,
-    narrow_position_scale=12.0,
-    orientation_scale=2.0,
+    origin_position=None,
+    origin_rotation=None,
 ):
-    distance = float(
-        np.linalg.norm(np.asarray(current_position) - np.asarray(target_position))
+    active = _base_object_score(
+        current_position, current_rotation, target_position, target_rotation
     )
-    position_term = 0.5 * math.exp(-float(broad_position_scale) * distance) + 0.5 * math.exp(
-        -float(narrow_position_scale) * distance
-    )
-    rotation_error = float(
-        np.linalg.norm(
-            Rotation.from_matrix(
-                np.asarray(target_rotation).T @ np.asarray(current_rotation)
-            ).as_rotvec()
+    if origin_position is not None and origin_rotation is not None:
+        passive = _base_object_score(
+            origin_position, origin_rotation, target_position, target_rotation
         )
-    )
-    return float(
-        position_term * (1.0 + math.exp(-float(orientation_scale) * rotation_error))
-    )
+        return float(min(2.0, max(0.0, 2.0 * (active - passive))))
+    return active
 
 
 def action_smoothness_reward(action, previous_action):

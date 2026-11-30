@@ -168,141 +168,154 @@ def open_loop_trial(hand, frame, closure_fraction, video_path=None):
 
 
 def reward_landscape(hand="allegro", rounds=100):
-    env = BowlContactEnv(hand, "soft-region", seed=0, randomize_reset=False)
-    env.reset(seed=0)
-    control_dt = env.control_dt
-    rest_pos = env._rest_object_position.copy()
-    rest_rot = Rotation.from_quat(
-        np.r_[env._rest_object_quaternion[1:], env._rest_object_quaternion[0]]
-    ).as_matrix()
+    def _world_dz_action(env, dz_m):
+        action = np.zeros(env.model.nu, dtype=np.float32)
+        delta_q = env._wrist_body_rot.T @ np.array([0.0, 0.0, float(dz_m)], dtype=float)
+        action[:3] = np.clip(delta_q / env.action_scale[:3], -1.0, 1.0)
+        return action
 
-    target_positions = []
-    target_rotations = []
-    for step in range(1, rounds + 1):
-        env._sim_step = step * env.control_repeat
-        pos, rot, _ = env._reference_pose()
-        target_positions.append(pos.copy())
-        target_rotations.append(rot.copy())
-    target_positions = np.asarray(target_positions, dtype=float)
-    target_rotations = np.asarray(target_rotations, dtype=float)
-    ref_lifts = target_positions[:, 2] - rest_pos[2]
+    def _finger_close_action(env, target_fingers):
+        action = np.zeros(env.model.nu, dtype=np.float32)
+        action[6:] = np.clip(
+            (target_fingers - env._ctrl_target[6:]) / env.action_scale[6:],
+            -1.0,
+            1.0,
+        )
+        return action
 
-    def evaluate_scenario(name, pos_fn, rot_fn, airborne_fn, rf_scale_fn):
-        tracker = StableLiftSuccessTracker(0.10, 0.3)
-        awarded = False
-        ro_sum = 0.0
-        rf_sum = 0.0
-        geom_sum = 0.0
-        bin_sum = 0.0
-        succ_sum = 0.0
-        gate_sum = 0.0
-        for step in range(rounds):
-            t_pos = target_positions[step]
-            t_rot = target_rotations[step]
-            obj_pos = pos_fn(step, t_pos)
-            obj_rot = rot_fn(step, t_rot)
-            ro = object_follow_reward(obj_pos, obj_rot, t_pos, t_rot)
-            z_lag = max(0.0, float(t_pos[2] - obj_pos[2]))
-            gate = contact_track_gate(float(ref_lifts[step]), z_lag)
-            lift = float(obj_pos[2] - rest_pos[2])
-            airborne_opposed = bool(airborne_fn(step, lift))
-            success = tracker.update(lift, airborne_opposed, control_dt)
-            if success and not awarded:
-                awarded = True
-                r_succ = 10.0
-            elif success and lift >= tracker.lift_threshold_m and airborne_opposed:
-                r_succ = 0.5
-            else:
-                r_succ = 0.0
-            ro_sum += ro
-            rf_sum += float(rf_scale_fn(step, t_pos, obj_pos))
-            geom_sum += 2.0 * gate
-            bin_sum += 1.0 * gate
-            succ_sum += r_succ
-            gate_sum += gate
-
-        totals_by_mode = {}
+    def rollout_policy(name, step_action_fn):
+        by_mode = {}
+        phys_summary = None
         for mode in REWARD_MODES:
-            r_f = rf_sum if mode == "paper-Rf" else 0.0
-            r_g = geom_sum if mode in ("exact-point", "soft-region") else 0.0
-            r_b = bin_sum if mode != "no-contact-control" else 0.0
-            total = ro_sum + r_f + r_g + r_b + succ_sum
-            totals_by_mode[mode] = {
+            env = BowlContactEnv(hand, mode, seed=0, randomize_reset=False)
+            env.reset(seed=0)
+            init_fingers = env._ctrl_target[6:].copy()
+            target_fingers_80 = init_fingers + 0.8 * (env.ctrl_high[6:] - init_fingers)
+            ro_sum = rf_sum = rg_sum = rb_sum = rs_sum = tot_sum = gate_sum = 0.0
+            airborne_steps = 0
+            max_airborne_mm = 0.0
+            max_lift_mm = 0.0
+            final_lift_mm = 0.0
+            success = False
+            for step in range(1, rounds + 1):
+                action = step_action_fn(env, step, target_fingers_80)
+                _, rew, _, _, info = env.step(action)
+                ro_sum += float(info["reward_object"])
+                rf_sum += float(info["reward_follow"])
+                rg_sum += float(info["reward_contact_geometry"])
+                rb_sum += float(info["reward_contact_binary"])
+                rs_sum += float(info["reward_success"])
+                tot_sum += float(rew)
+                gate_sum += float(info["reward_track_gate"])
+                lift_mm = 1000.0 * float(info["lift_m"])
+                max_lift_mm = max(max_lift_mm, lift_mm)
+                final_lift_mm = lift_mm
+                if int(info["floor_object_contacts"]) == 0:
+                    airborne_steps += 1
+                    max_airborne_mm = max(max_airborne_mm, lift_mm)
+                success = success or bool(info["success"])
+            env.close()
+            by_mode[mode] = {
                 "R_o_sum": float(ro_sum),
-                "R_f_sum": float(r_f),
-                "R_geom_sum": float(r_g),
-                "R_bin_sum": float(r_b),
-                "R_succ_sum": float(succ_sum),
-                "total": float(total),
+                "R_f_sum": float(rf_sum),
+                "R_geom_sum": float(rg_sum),
+                "R_bin_sum": float(rb_sum),
+                "R_succ_sum": float(rs_sum),
+                "total": float(tot_sum),
             }
-        return {
-            "scenario": name,
-            "mean_track_gate": float(gate_sum / rounds),
-            "by_mode": totals_by_mode,
+            if phys_summary is None:
+                phys_summary = {
+                    "airborne_steps": int(airborne_steps),
+                    "max_airborne_lift_mm": float(max_airborne_mm),
+                    "max_lift_mm": float(max_lift_mm),
+                    "final_lift_mm": float(final_lift_mm),
+                    "mean_track_gate": float(gate_sum / rounds),
+                    "success": bool(success),
+                }
+        return {"scenario": name, "physics": phys_summary, "by_mode": by_mode}
+
+    def act_untouched(env, step, target_f):
+        return _world_dz_action(env, 0.01)
+
+    def act_air_guitar_rf(env, step, target_f):
+        if step <= 30:
+            return np.zeros(env.model.nu, dtype=np.float32)
+        if step <= 61:
+            return _world_dz_action(env, 0.01)
+        return np.zeros(env.model.nu, dtype=np.float32)
+
+    def act_floor_pin(env, step, target_f):
+        if step <= 8:
+            return _world_dz_action(env, -0.01)
+        if step <= 24:
+            return _finger_close_action(env, target_f)
+        return _world_dz_action(env, -0.001)
+
+    def act_real_lift_15cm(env, step, target_f):
+        if step <= 7:
+            return _world_dz_action(env, -0.01)
+        if step <= 14:
+            return np.zeros(env.model.nu, dtype=np.float32)
+        if step <= 30:
+            return _finger_close_action(env, target_f)
+        if step <= 46:
+            return _world_dz_action(env, 0.01)
+        return np.zeros(env.model.nu, dtype=np.float32)
+
+    def act_real_lift_30cm(env, step, target_f):
+        if step <= 7:
+            return _world_dz_action(env, -0.01)
+        if step <= 14:
+            return np.zeros(env.model.nu, dtype=np.float32)
+        if step <= 30:
+            return _finger_close_action(env, target_f)
+        if step <= 61:
+            return _world_dz_action(env, 0.01)
+        return np.zeros(env.model.nu, dtype=np.float32)
+
+    scenarios = {
+        "untouched": rollout_policy("untouched", act_untouched),
+        "air_guitar_rf": rollout_policy("air_guitar_rf", act_air_guitar_rf),
+        "floor_pin": rollout_policy("floor_pin", act_floor_pin),
+        "real_lift_15cm": rollout_policy("real_lift_15cm", act_real_lift_15cm),
+        "real_lift_30cm": rollout_policy("real_lift_30cm", act_real_lift_30cm),
+    }
+
+    checks = {}
+    for mode in ("paper-Rf", "exact-point", "soft-region"):
+        u = scenarios["untouched"]["by_mode"][mode]["total"]
+        a = scenarios["air_guitar_rf"]["by_mode"][mode]["total"]
+        f = scenarios["floor_pin"]["by_mode"][mode]["total"]
+        l15 = scenarios["real_lift_15cm"]["by_mode"][mode]["total"]
+        l30 = scenarios["real_lift_30cm"]["by_mode"][mode]["total"]
+        monotonic = bool(u < a < l15 < l30)
+        pin_margin = float(l15 - f)
+        checks[mode] = {
+            "untouched": u,
+            "air_guitar_rf": a,
+            "floor_pin": f,
+            "real_lift_15cm": l15,
+            "real_lift_30cm": l30,
+            "monotonic_pass": monotonic,
+            "lift15_minus_floor_pin": pin_margin,
+            "pin_margin_pass": bool(pin_margin > 100.0),
         }
+        if not monotonic:
+            raise AssertionError(
+                f"{mode} failed strict monotonicity: "
+                f"untouched={u:.2f}, air_guitar={a:.2f}, lift15={l15:.2f}, lift30={l30:.2f}"
+            )
+        if pin_margin <= 100.0:
+            raise AssertionError(
+                f"{mode} failed floor_pin margin: lift15({l15:.2f}) - floor_pin({f:.2f}) = {pin_margin:.2f} <= 100"
+            )
 
-    # Tier 1: Static bowl pinned on the table (full local contact, hand stays at table)
-    # For paper-Rf, palm stays near table instead of following lifted reference palm.
-    tier1 = evaluate_scenario(
-        "tier1_static_table_pin",
-        pos_fn=lambda step, t_pos: rest_pos,
-        rot_fn=lambda step, t_rot: rest_rot,
-        airborne_fn=lambda step, lift: False,
-        rf_scale_fn=lambda step, t_pos, obj_pos: 0.1 + (1.0 - np.tanh(float(np.linalg.norm(t_pos - obj_pos)))) + 1.0,
-    )
-    # Tier 2: Half-lift (follows reference XY/Z up to +10 cm and holds airborne opposed grasp)
-    tier2 = evaluate_scenario(
-        "tier2_half_lift_10cm_hold",
-        pos_fn=lambda step, t_pos: np.array(
-            [t_pos[0], t_pos[1], min(float(t_pos[2]), float(rest_pos[2] + 0.10))]
-        ),
-        rot_fn=lambda step, t_rot: t_rot,
-        airborne_fn=lambda step, lift: lift >= 0.02,
-        rf_scale_fn=lambda step, t_pos, obj_pos: 0.1 + (1.0 - np.tanh(float(np.linalg.norm(t_pos - obj_pos)))) + 1.0,
-    )
-    # Tier 3: Oracle full reference tracking
-    tier3 = evaluate_scenario(
-        "tier3_oracle_full_track",
-        pos_fn=lambda step, t_pos: t_pos,
-        rot_fn=lambda step, t_rot: t_rot,
-        airborne_fn=lambda step, lift: lift >= 0.02,
-        rf_scale_fn=lambda step, t_pos, obj_pos: 2.1,
-    )
-
-    result = {
+    return {
         "hand": hand,
         "rounds": int(rounds),
-        "approach_control_steps": int(env.approach_control_steps),
-        "reference_lift_mm": {
-            "step_1": float(1000.0 * ref_lifts[0]),
-            "step_15": float(1000.0 * ref_lifts[14]),
-            "step_25": float(1000.0 * ref_lifts[24]),
-            "step_58": float(1000.0 * ref_lifts[57]),
-            "max": float(1000.0 * ref_lifts.max()),
-            "final": float(1000.0 * ref_lifts[-1]),
-        },
-        "scenarios": {
-            "tier1_static_table_pin": tier1,
-            "tier2_half_lift_10cm_hold": tier2,
-            "tier3_oracle_full_track": tier3,
-        },
-        "gaps_by_mode": {
-            mode: {
-                "tier2_minus_tier1": float(
-                    tier2["by_mode"][mode]["total"] - tier1["by_mode"][mode]["total"]
-                ),
-                "tier3_minus_tier1": float(
-                    tier3["by_mode"][mode]["total"] - tier1["by_mode"][mode]["total"]
-                ),
-                "tier3_minus_tier2": float(
-                    tier3["by_mode"][mode]["total"] - tier2["by_mode"][mode]["total"]
-                ),
-            }
-            for mode in REWARD_MODES
-        },
+        "scenarios": scenarios,
+        "checks": checks,
     }
-    env.close()
-    return result
 
 
 def main():

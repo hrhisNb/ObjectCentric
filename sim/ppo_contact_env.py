@@ -103,7 +103,7 @@ class BowlContactEnv(gym.Env):
         patch_points=96,
         randomize_reset=True,
         render_mode=None,
-        approach_control_steps=15,
+        approach_control_steps=30,
     ):
         super().__init__()
         if hand not in ("inspire", "allegro"):
@@ -444,6 +444,7 @@ class BowlContactEnv(gym.Env):
         self._control_step = 0
         self._episode_origin_position = object_position.copy()
         self._episode_origin_quaternion = object_quaternion.copy()
+        self._episode_origin_rotation = _matrix_from_wxyz(self._episode_origin_quaternion)
         self._episode_yaw = dyaw
         self._episode_initial_z = float(self.data.xpos[self.object_body_id, 2])
         self._success_tracker.reset()
@@ -511,6 +512,8 @@ class BowlContactEnv(gym.Env):
             current_rotation,
             target_position,
             target_rotation,
+            origin_position=self._episode_origin_position,
+            origin_rotation=self._episode_origin_rotation,
         )
 
     def _robot_follow_reward(self):
@@ -606,16 +609,21 @@ class BowlContactEnv(gym.Env):
         object_position, object_rotation = self._current_object_pose()
         target_position, target_rotation, _ = self._reference_pose()
         odom = object_follow_reward(
-            object_position, object_rotation, target_position, target_rotation
+            object_position,
+            object_rotation,
+            target_position,
+            target_rotation,
+            origin_position=self._episode_origin_position,
+            origin_rotation=self._episode_origin_rotation,
         )
         hand_contacts, thumb_and_other = self._hand_object_contacts()
         floor_contacts = self._floor_object_contacts()
         contact_result = self._contact_reward(object_position, object_rotation)
         lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
 
-        ref_lift = float(target_position[2] - self._episode_initial_z)
-        z_lag = max(0.0, float(target_position[2] - object_position[2]))
-        track_gate = contact_track_gate(ref_lift, z_lag)
+        ref_disp = float(np.linalg.norm(target_position - self._episode_origin_position))
+        pos_err = float(np.linalg.norm(target_position - object_position))
+        track_gate = contact_track_gate(ref_disp, pos_err)
 
         geometry_term, binary_term = contact_terms(
             self.reward_mode, contact_result.reward, thumb_and_other
@@ -623,7 +631,11 @@ class BowlContactEnv(gym.Env):
         geometry_term *= track_gate
         binary_term *= track_gate
         contact_term = geometry_term + binary_term
-        follow_term = self._robot_follow_reward() if self.reward_mode == "paper-Rf" else 0.0
+        follow_term = (
+            self._robot_follow_reward() * track_gate
+            if self.reward_mode == "paper-Rf"
+            else 0.0
+        )
 
         airborne_opposed = bool(thumb_and_other) and (floor_contacts == 0)
         self._success = self._success_tracker.update(
@@ -632,13 +644,13 @@ class BowlContactEnv(gym.Env):
         success_event = bool(self._success and not self._success_awarded)
         if success_event:
             self._success_awarded = True
-            success_reward = 10.0
+            success_reward = 15.0
         elif (
             self._success
             and lift >= self._success_tracker.lift_threshold_m
             and airborne_opposed
         ):
-            success_reward = 0.5
+            success_reward = 4.0
         else:
             success_reward = 0.0
         reward = follow_term + odom + contact_term + success_reward

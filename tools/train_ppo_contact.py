@@ -28,8 +28,13 @@ from sim.ppo_contact_env import REWARD_MODES, BowlContactEnv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_env(hand, reward_mode, seed):
-    return BowlContactEnv(hand=hand, reward_mode=reward_mode, seed=seed)
+def _make_env(hand, reward_mode, seed, randomize_reset=True):
+    return BowlContactEnv(
+        hand=hand,
+        reward_mode=reward_mode,
+        seed=seed,
+        randomize_reset=randomize_reset,
+    )
 
 
 class TrainingMetrics(BaseCallback):
@@ -138,12 +143,12 @@ def summarize_evaluation(results):
     }
 
 
-def evaluate(model, hand, reward_mode, eval_seeds, video_path=None):
+def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_reset=True):
     env = BowlContactEnv(
         hand=hand,
         reward_mode=reward_mode,
         seed=eval_seeds[0],
-        randomize_reset=True,
+        randomize_reset=randomize_reset,
         render_mode=None,
     )
     results = []
@@ -241,7 +246,7 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None):
             hand=hand,
             reward_mode=reward_mode,
             seed=best_seed,
-            randomize_reset=True,
+            randomize_reset=randomize_reset,
             render_mode="rgb_array",
         )
         try:
@@ -309,11 +314,19 @@ def main():
     parser.add_argument("--total-timesteps", type=int, default=50000)
     parser.add_argument("--n-envs", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--eval-episodes", type=int, default=20)
+    parser.add_argument("--eval-episodes", type=int, default=None)
+    parser.add_argument("--no-randomize-reset", action="store_true")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--no-video", action="store_true")
     args = parser.parse_args()
+
+    randomize_reset = not args.no_randomize_reset
+    eval_episodes = (
+        int(args.eval_episodes)
+        if args.eval_episodes is not None
+        else (20 if randomize_reset else 3)
+    )
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -333,7 +346,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     factories = [
-        partial(_make_env, args.hand, args.reward_mode, args.seed * 100 + rank)
+        partial(_make_env, args.hand, args.reward_mode, args.seed * 100 + rank, randomize_reset)
         for rank in range(args.n_envs)
     ]
     venv = VecMonitor(SubprocVecEnv(factories, start_method="spawn"))
@@ -343,14 +356,14 @@ def main():
     model = PPO(
         "MlpPolicy",
         venv,
-        learning_rate=3e-4,
-        n_steps=512,
-        batch_size=512,
-        n_epochs=5,
+        learning_rate=2e-4,
+        n_steps=256,
+        batch_size=256,
+        n_epochs=8,
         gamma=0.98,
         gae_lambda=0.95,
         clip_range=0.2,
-        target_kl=0.02,
+        target_kl=0.03,
         ent_coef=0.0,
         vf_coef=0.5,
         max_grad_norm=0.5,
@@ -362,22 +375,37 @@ def main():
     model.set_logger(logger)
     callback = TrainingMetrics()
     model.learn(total_timesteps=args.total_timesteps, callback=callback, progress_bar=False)
+    n_updates = int(getattr(model, "_n_updates", 0))
+    policy_std_vec = np.exp(model.policy.log_std.detach().cpu().numpy())
+    final_policy_std = float(np.mean(policy_std_vec))
     model.save(output_dir / "policy")
     callback.save(output_dir)
     plot_history(callback.history, output_dir / "training_curve.png")
     venv.close()
 
-    eval_seeds = [10000 + args.seed * 100 + index for index in range(args.eval_episodes)]
+    eval_seeds = [10000 + args.seed * 100 + index for index in range(eval_episodes)]
     video_path = None if args.no_video else output_dir / "policy_rollout.mp4"
-    evaluation = evaluate(model, args.hand, args.reward_mode, eval_seeds, video_path)
+    evaluation = evaluate(
+        model,
+        args.hand,
+        args.reward_mode,
+        eval_seeds,
+        video_path,
+        randomize_reset=randomize_reset,
+    )
     aggregate = summarize_evaluation(evaluation)
+    aggregate["n_updates"] = n_updates
+    aggregate["final_policy_std"] = final_policy_std
     summary = {
         "hand": args.hand,
         "reward_mode": args.reward_mode,
         "seed": args.seed,
+        "randomize_reset": bool(randomize_reset),
         "total_timesteps": args.total_timesteps,
         "n_envs": args.n_envs,
         "device": args.device,
+        "n_updates": n_updates,
+        "final_policy_std": final_policy_std,
         "aggregate": aggregate,
         "evaluation": evaluation,
         "successes": aggregate["successes"],

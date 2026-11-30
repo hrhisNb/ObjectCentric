@@ -3,9 +3,53 @@
 > 记录实际发生的数据处理、实测数字与产物路径。倒序，新在上。
 
 > **最新实验状态（2026-11-30）**
-> - **M0 完成**：初始化本地 Git 仓库（基线 commit `84c4e12`）；补齐 `WORK_LOG.md` 与 `research.md`（同步 2026-11-23 撞车审计）；收紧成功判据为 `thumb_and_other and floor_contacts == 0` 并在评估中新增 `airborne_steps` / `max_airborne_lift_mm` / `final_tilt_deg`。
-> - **M1（接近缓冲 0.45 s + 双尺度 $R_o$ + 接触跟踪门控 + PPO 超参修正）**：单测 **41/41** 与新版预检门全绿；反事实奖励景观满足档位 1 ≪ 档位 2 ≪ 档位 3。
-> - **Allegro M1 300k 四组 20 种子评估**：触发 Go/No-Go 边界，四组成功率均为 **0/20**（`exact-point` 最大离地抬升中位/最大 `0.0 / 2.84 mm`，`soft-region` `2.10 / 4.50 mm`）。PPO 优化已稳定（`approx_kl ≈ 0.020–0.023`、`EV = 0.977–0.994`），`seed=10000` 逐 10 步轨迹已定位新物理断点（见下方详细诊断），**未扩训 1M、未动 Inspire，待人工视频验收与决策**。
+> - **M1-Fix 两级解耦闯关全线突破！**（净增量 $R_o$ + 三维无特化零保底 `contact_track_gate` 覆盖含 `paper-Rf` 在内的全部引导项 + `30` 控制步缓冲 + 内外对握权重 `[0.50, 0.25, 0.25]` + 成功保持 `+15/+4` + PPO `n_steps=256, n_epochs=8, lr=2e-4, target_kl=0.03`）。
+> - **验证闸门**：单测 **42/42 OK**；`preflight_ppo_contact.py` 双手四道门禁全绿；5 条真实物理前滚轨迹严格满足 `untouched < air_guitar_rf < real_lift_15cm < real_lift_30cm` 且 `real_lift_15cm - floor_pin > +250`。
+> - **第一关（固定初态 300k，3 局）**：`exact-point` **3/3 (100%)**（离地 87 步，492.2 mm）、`soft-region` **3/3 (100%)**（离地 89 步，357.9 mm）。
+> - **第二关（标准随机初态 300k，20 留出种子）**：`paper-Rf` **20/20 (100%)**、`exact-point` **20/20 (100%)**、`soft-region` **20/20 (100%)**（三组均 **0 掉碗**，CI `[83.9%, 100.0%]`）、负对照 `no-contact-control` **0/20 (0%)**（`airborne_steps=0`）。**待人工验收 6 段 101 帧 MP4 视频后决定是否冻结奖励并推上 4090 跑 `1.5M × 3 seeds`。**
+
+---
+
+## 2026-11-30 星期一 · M1-Fix 与 Allegro 两级闯关（固定初态 3/3 + 随机初态三组 20/20 满贯）
+
+### 做了什么
+
+1. **奖励与环境修正（`sim/ppo_contact_rewards.py`、`sim/ppo_contact_env.py`）**：
+   - `contact_reward` 改为内外对握平衡加权 `[0.50, 0.25, 0.25]`（`thumb / index / middle`，满分仍 `2.0`）。
+   - `object_follow_reward` 升级为相对初态静止的净增量得分：`min(2.0, max(0.0, 2.0 * (active - passive)))`，基础核 $b = 1.5\exp(-4\|p-\hat{p}\|) + 0.5\exp(-2\|\log(\hat{R}^\top R)\|)$（躺地不动恒为 `0.0`）。
+   - `contact_track_gate` 升级为三维无特化门控：`ref_disp <= 0.02` 时为 `1.0`，否则 `exp(-8 * max(0, pos_err - 0.03))`（去除 Z 轴特化与 0.3 高保底），并同时门控 `geometry_term`、`binary_term` 与 `paper-Rf` 的 `follow_term`。
+   - 接近+合拢缓冲期 `approach_control_steps` 从 `15` 增至 `30`（`0.90 s`）；成功保持奖励对齐至首次 `+15.0`、后续每步 `+4.0`（维持 `thumb_and_other and floor_contacts == 0` 严苛判据）。
+2. **训练与诊断工具（`tools/train_ppo_contact.py`、`tools/diagnose_ppo_grasp.py`）**：
+   - 新增 `--no-randomize-reset` 开关；PPO 调整为 `lr=2e-4, n_steps=256, batch_size=256, n_epochs=8, gamma=0.98, gae_lambda=0.95, target_kl=0.03`，并在 `evaluation.json` 记录 `n_updates` 与 `final_policy_std`。
+   - 重写 `reward_landscape()` 为 5 条真实物理前滚序列（`untouched / air_guitar_rf / floor_pin / real_lift_15cm / real_lift_30cm`）并加严格单调与 `+100` 边际硬断言。
+3. **验证闸门**：单测 **42/42 OK**；`preflight_ppo_contact.py` 全绿（奖励耗时 `38.3 µs`，8-env 吞吐 `2476 / 2494 sps`）；5 条真物理轨迹全过硬断言（`real_lift_15cm` 实测离地 `195.0 mm`，`real_lift_30cm` 离地 `345.0 mm`，三组总分差 `lift15 - floor_pin = +251.0 ~ +259.6`）。
+
+### 第一关实测（固定初态 `--no-randomize-reset`，Allegro 300k，`eval_episodes=3`）
+
+| 奖励组 | 成功率（95% Wilson CI） | 离地步数中位 | 最大离地抬升（mm）中位 / 最大 | 末帧倾角（deg） | `R_o` | `R_geom` | `R_bin` | `R_succ` | `R_total` | `n_updates` (梯度步) | `final_std` | 曲线前/中/后斜率（分/100k） |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `exact-point` | **3/3** (`100%`, `[43.9%, 100%]`) | 87.0 | 492.2 / 492.2 | 155.5 | 0.303 | 0.661 | 0.611 | 3.070 | 4.644 | 1176 (`9408`) | 0.966 | `+58.6 / +260.2 / +154.5` |
+| `soft-region` | **3/3** (`100%`, `[43.9%, 100%]`) | 89.0 | 357.9 / 357.9 | 136.7 | 0.563 | 0.986 | 0.797 | 3.070 | 5.417 | 1176 (`9408`) | 0.968 | `+101.8 / +188.0 / +118.1` |
+
+### 第二关实测（标准随机初态 `randomize_reset=True`，Allegro 300k，`eval_episodes=20`）
+
+| 奖励组 | 成功率（95% Wilson CI） | 掉碗 | 离地步数中位 | 最大离地抬升（mm）中位 / 最大 | 末帧倾角（deg）中位 / 最大 | `R_o` | `R_f` | `R_geom` | `R_bin` | `R_succ` | `R_total` | `n_updates` (梯度步) | `final_std` | 曲线前/中/后斜率（分/100k） |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `paper-Rf` | **20/20** (`100%`, `[83.9%, 100%]`) | 0 | 83.0 | 350.9 / 426.7 | 34.5 / 76.7 | 0.345 | 0.874 | 0.000 | 0.580 | 2.768 | 4.566 | 1174 (`9392`) | 0.972 | `+43.0 / +233.1 / +100.4` |
+| `exact-point` | **20/20** (`100%`, `[83.9%, 100%]`) | 0 | 88.0 | 326.7 / 332.5 | 48.0 / 60.9 | 0.638 | 0.000 | 0.821 | 0.780 | 3.048 | 5.288 | 1176 (`9408`) | 0.978 | `+69.1 / +168.7 / +155.5` |
+| `soft-region` | **20/20** (`100%`, `[83.9%, 100%]`) | 0 | 87.0 | 388.8 / 395.1 | 40.0 / 62.2 | 0.554 | 0.000 | 0.985 | 0.781 | 2.950 | 5.270 | 1176 (`9408`) | 0.971 | `+59.4 / +283.7 / +141.3` |
+| `no-contact-control` | **0/20** (`0%`, `[0.0%, 16.1%]`) | 0 | 0.0 | 0.0 / 0.0 | 22.8 / 22.9 | 0.407 | 0.000 | 0.000 | 0.000 | 0.000 | 0.407 | 1145 (`9160`) | 0.907 | `+20.5 / +12.1 / +3.6` |
+
+### 产物（绝对路径，6 段 MP4 均已验为 101 帧 H.264 非静帧）
+
+- 第一关总目录：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1fix_fixedreset_s0_steps300k`
+  - `exact-point/policy_rollout.mp4`（seed `10000`，101 帧，`h264`，`165.4 KB`）
+  - `soft-region/policy_rollout.mp4`（seed `10000`，101 帧，`h264`，`156.0 KB`）
+- 第二关总目录：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m1fix_randreset_s0_steps300k`
+  - `paper-Rf/policy_rollout.mp4`（seed `10019`，101 帧，`h264`，`142.6 KB`）
+  - `exact-point/policy_rollout.mp4`（seed `10015`，101 帧，`h264`，`138.2 KB`）
+  - `soft-region/policy_rollout.mp4`（seed `10006`，101 帧，`h264`，`139.5 KB`）
+  - `no-contact-control/policy_rollout.mp4`（seed `10012`，101 帧，`h264`，`120.6 KB`）
 
 ---
 
