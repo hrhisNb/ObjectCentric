@@ -99,14 +99,16 @@ def contact_reward(pad_points, pad_normals, patch_points, patch_normals):
         distance = math.sqrt(max(float(squared[nearest]), 0.0))
         opposite = -float(np.dot(pad_normals[finger], patch_normals[finger, nearest]))
         alignment = 0.5 * (1.0 + max(-1.0, min(1.0, opposite)))
-        broad = 0.5 * (1.0 - math.tanh(2.0 * distance))
-        near = 0.5 * (1.0 - math.tanh(15.0 * distance))
+        broad = 0.35 * (1.0 - math.tanh(3.0 * distance))
+        near = 0.65 * (1.0 - math.tanh(25.0 * distance))
         distances[finger] = distance
         alignments[finger] = alignment
         per_finger[finger] = broad + near * alignment
-    finger_weights = np.array([0.50, 0.25, 0.25], dtype=float)
+    r_inner = float(per_finger[0])
+    r_outer = 0.5 * float(per_finger[1] + per_finger[2])
+    reward = 0.5 * (r_inner + r_outer) + (r_inner * r_outer)
     return ContactRewardResult(
-        reward=2.0 * float(np.dot(finger_weights, per_finger)),
+        reward=float(reward),
         distances=distances,
         alignments=alignments,
     )

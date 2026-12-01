@@ -7,7 +7,7 @@ import mujoco
 import numpy as np
 import trimesh
 from gymnasium import spaces
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from sim.contact_geometry import SurfaceRegion
 from sim.pad_contact import build_pad_model
@@ -40,6 +40,7 @@ SCENE_TEMPLATE = (
     / "scene.xml"
 )
 REWARD_MODES = ("paper-Rf", "exact-point", "soft-region", "no-contact-control")
+PREGRASP_MODES = ("spider", "contact-prior")
 FINGERS = ("thumb", "index", "middle")
 PREGRASP_FRAME_BY_HAND = {"inspire": 29, "allegro": 46}
 PREGRASP_CLEARANCE_BY_HAND = {"inspire": 0.0, "allegro": 0.075}
@@ -106,14 +107,18 @@ class BowlContactEnv(gym.Env):
         randomize_reset=True,
         render_mode=None,
         approach_control_steps=30,
+        pregrasp_mode="spider",
     ):
         super().__init__()
         if hand not in ("inspire", "allegro"):
             raise ValueError(f"Unknown hand: {hand}")
         if reward_mode not in REWARD_MODES:
             raise ValueError(f"Unknown reward mode: {reward_mode}")
+        if pregrasp_mode not in PREGRASP_MODES:
+            raise ValueError(f"Unknown pregrasp mode: {pregrasp_mode}")
         self.hand = hand
         self.reward_mode = reward_mode
+        self.pregrasp_mode = pregrasp_mode
         self.seed_value = int(seed)
         self.randomize_reset = bool(randomize_reset)
         self.render_mode = render_mode
@@ -156,7 +161,7 @@ class BowlContactEnv(gym.Env):
             [0.5, 0.5, 0.5, 2.0, 2.0, 2.0] + [4.0] * (self.model.nu - 6),
             dtype=float,
         )
-        action_scale = np.array([0.01, 0.01, 0.01, 0.05, 0.05, 0.05] + [0.08] * (self.model.nu - 6))
+        action_scale = np.array([0.01, 0.01, 0.01, 0.10, 0.10, 0.10] + [0.08] * (self.model.nu - 6))
         self.action_scale = action_scale
         self.action_space = spaces.Box(-1.0, 1.0, shape=(self.model.nu,), dtype=np.float32)
         self._obs_dim = 2 * self.model.nu + 28
@@ -255,6 +260,12 @@ class BowlContactEnv(gym.Env):
         joint_id = self.model.joint(name).id
         return int(self.model.jnt_qposadr[joint_id])
 
+    @staticmethod
+    def _is_finger_distal_or_mid(geom_name):
+        return ("palm" not in geom_name) and (
+            geom_name.endswith("_0") or geom_name.endswith("_1")
+        )
+
     def _hand_object_contacts(self):
         hand_object = 0
         thumb = False
@@ -267,12 +278,50 @@ class BowlContactEnv(gym.Env):
             if not hand_pair:
                 continue
             hand_id = g1 if self._hand_geom[g1] else g2
+            hname = self.geom_names[hand_id]
             hand_object += 1
-            if "_thumb_" in self.geom_names[hand_id]:
+            if not self._is_finger_distal_or_mid(hname):
+                continue
+            if "_thumb_" in hname:
                 thumb = True
             else:
                 other = True
         return hand_object, thumb and other
+
+    def _grasp_closure_telemetry(self):
+        f_thumb_w = np.zeros(3, dtype=float)
+        f_other_w = np.zeros(3, dtype=float)
+        c_force = np.zeros(6, dtype=float)
+        for idx in range(self.data.ncon):
+            g1, g2 = (int(value) for value in self.data.contact.geom[idx])
+            hand_is_g1 = bool(self._hand_geom[g1] and self._object_geom[g2])
+            hand_is_g2 = bool(self._hand_geom[g2] and self._object_geom[g1])
+            if not (hand_is_g1 or hand_is_g2):
+                continue
+            hand_id = g1 if hand_is_g1 else g2
+            hname = self.geom_names[hand_id]
+            if not self._is_finger_distal_or_mid(hname):
+                continue
+            mujoco.mj_contactForce(self.model, self.data, idx, c_force)
+            frame = self.data.contact.frame[idx].reshape(3, 3)
+            f_world = frame.T @ c_force[:3]
+            f_on_obj = f_world if hand_is_g1 else -f_world
+            if "_thumb_" in hname:
+                f_thumb_w += f_on_obj
+            else:
+                f_other_w += f_on_obj
+        ft = float(np.linalg.norm(f_thumb_w))
+        fo = float(np.linalg.norm(f_other_w))
+        if ft >= 1.5 and fo >= 1.5:
+            opp_cos = float(-np.dot(f_thumb_w, f_other_w) / (ft * fo))
+        else:
+            opp_cos = 0.0
+        return {
+            "thumb_force_n": ft,
+            "other_finger_force_n": fo,
+            "opposition_cos": opp_cos,
+            "opposed_closure": bool(ft >= 1.5 and fo >= 1.5 and opp_cos >= 0.5),
+        }
 
     def _floor_object_contacts(self):
         count = 0
@@ -306,67 +355,7 @@ class BowlContactEnv(gym.Env):
                     floor_pen = pen_mm
         return ho_pen, self_pen, floor_pen
 
-    def _build_canonical_reset(self):
-        frame = self.pregrasp_frame
-        pre_grasp_q = self.reference_q[frame].copy()
-        self.data.qpos[:] = pre_grasp_q
-        self.data.qvel[:] = 0.0
-        self.data.ctrl[:] = pre_grasp_q[self.actuator_joint_qpos]
-        mujoco.mj_forward(self.model, self.data)
-        if self.pregrasp_clearance > 0.0:
-            palm_before = self.data.site_xpos[self.palm_site_id].copy()
-            jacobian = np.zeros((3, 3))
-            epsilon = 1e-5
-            for column, address in enumerate(self.actuator_joint_qpos[:3]):
-                self.data.qpos[address] += epsilon
-                mujoco.mj_forward(self.model, self.data)
-                jacobian[:, column] = (
-                    self.data.site_xpos[self.palm_site_id] - palm_before
-                ) / epsilon
-                self.data.qpos[address] -= epsilon
-            mujoco.mj_forward(self.model, self.data)
-            delta = np.linalg.solve(
-                jacobian, np.array([0.0, 0.0, self.pregrasp_clearance])
-            )
-            for joint, address in enumerate(self.actuator_joint_qpos[:3]):
-                pre_grasp_q[address] += delta[joint]
-            self.data.qpos[:] = pre_grasp_q
-            self.data.qvel[:] = 0.0
-            self.data.ctrl[:] = pre_grasp_q[self.actuator_joint_qpos]
-        for actuator in range(self.model.nu):
-            self.data.ctrl[actuator] = self.data.qpos[self.actuator_joint_qpos[actuator]]
-        settle = int(round(2.0 / self.sim_dt))
-        for _ in range(settle):
-            mujoco.mj_step(self.model, self.data)
-        mujoco.mj_forward(self.model, self.data)
-        if self._floor_object_contacts() == 0:
-            raise RuntimeError("Bowl did not settle on the support surface")
-        if self._hand_object_contacts()[0] != 0:
-            raise RuntimeError("Bowl contacted the pre-grasp hand while settling")
-        self._pre_grasp_q = self.data.qpos.copy()
-        self._canonical_pregrasp_palm_position = self.data.site_xpos[self.palm_site_id].copy()
-        self._pre_grasp_lift = self.pregrasp_clearance
-        self._rest_object_position = self.data.qpos[
-            self.object_qpos_adr:self.object_qpos_adr + 3
-        ].copy()
-        self._rest_object_quaternion = self.data.qpos[
-            self.object_qpos_adr + 3:self.object_qpos_adr + 7
-        ].copy()
-        self._rest_object_quaternion /= np.linalg.norm(self._rest_object_quaternion)
-
-        raw_position = self.reference_q[:, self.object_qpos_adr:self.object_qpos_adr + 3]
-        raw_quaternion = self.reference_q[:, self.object_qpos_adr + 3:self.object_qpos_adr + 7]
-        raw_rotation = np.array([_matrix_from_wxyz(q) for q in raw_quaternion])
-        initial_rotation = raw_rotation[frame]
-        rest_rotation = _matrix_from_wxyz(self._rest_object_quaternion)
-        alignment = rest_rotation @ initial_rotation.T
-        canonical_position = (
-            self._rest_object_position
-            + (alignment @ (raw_position - raw_position[frame]).T).T
-        )
-        canonical_rotation = np.array([alignment @ rotation for rotation in raw_rotation])
-        self._canonical_reference_position = canonical_position
-        self._canonical_reference_rotation = canonical_rotation
+    def _init_wrist_metadata(self):
         wrist_pos_names = ("right_pos_x", "right_pos_y", "right_pos_z")
         wrist_rot_names = ("right_rot_x", "right_rot_y", "right_rot_z")
         wrist_ids = [self.model.joint(name).id for name in wrist_pos_names + wrist_rot_names]
@@ -398,6 +387,180 @@ class BowlContactEnv(gym.Env):
             [self.model.jnt_range[self.model.joint(name).id, 1] for name in wrist_rot_names],
             dtype=float,
         )
+
+    def _compute_analytic_pregrasp_q(self, frame):
+        # 1. Lift hand +0.25 m in world z and settle the object for 2.0 s
+        settle_q = self.reference_q[frame].copy()
+        settle_q[self._wrist_pos_adrs] += self._wrist_body_rot.T @ np.array([0.0, 0.0, 0.25])
+        self.data.qpos[:] = settle_q
+        self.data.qvel[:] = 0.0
+        self.data.ctrl[:] = settle_q[self.actuator_joint_qpos]
+        settle_steps = int(round(2.0 / self.sim_dt))
+        for _ in range(settle_steps):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+        if self._floor_object_contacts() == 0:
+            raise RuntimeError("Bowl did not settle on the support surface")
+        if self._hand_object_contacts()[0] != 0:
+            raise RuntimeError("Bowl contacted the raised hand while settling")
+        self._rest_object_position = self.data.qpos[
+            self.object_qpos_adr:self.object_qpos_adr + 3
+        ].copy()
+        self._rest_object_quaternion = self.data.qpos[
+            self.object_qpos_adr + 3:self.object_qpos_adr + 7
+        ].copy()
+        self._rest_object_quaternion /= np.linalg.norm(self._rest_object_quaternion)
+
+        # 2. Robot-intrinsic open-hand configuration
+        ctrl_range = self.ctrl_high - self.ctrl_low
+        if self.hand == "allegro":
+            q_open = self.ctrl_low + 0.15 * ctrl_range
+            q_open[[6, 10, 14]] = 0.0
+            q_open[18] = self.ctrl_low[18] + 0.90 * ctrl_range[18]
+            q_open[19] = self.ctrl_low[19] + 0.25 * ctrl_range[19]
+            clearance_z = 0.080
+        else:
+            q_open = self.ctrl_low + 0.10 * ctrl_range
+            q_open[6] = self.ctrl_low[6] + 0.85 * ctrl_range[6]
+            clearance_z = 0.070
+
+        # 3. Intrinsic hand frame R_hand_0 at wrist zero + q_open
+        work_q = self.data.qpos.copy()
+        work_q[self._wrist_pos_adrs] = 0.0
+        work_q[self._wrist_rot_adrs] = 0.0
+        work_q[self.actuator_joint_qpos[6:]] = q_open[6:]
+        self.data.qpos[:] = work_q
+        self.data.qvel[:] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+        p_palm_w = self.data.site_xpos[self.palm_site_id].copy()
+        p_pads_w = self.data.site_xpos[self._pad_site_ids].copy()
+        p_gc_w = 0.5 * (p_pads_w[0] + 0.5 * (p_pads_w[1] + p_pads_w[2]))
+        u_opp_h = 0.5 * (p_pads_w[1] + p_pads_w[2]) - p_pads_w[0]
+        u_opp_h /= np.linalg.norm(u_opp_h)
+        reach_raw_h = p_gc_w - p_palm_w
+        u_reach_h = reach_raw_h - np.dot(reach_raw_h, u_opp_h) * u_opp_h
+        u_reach_h /= np.linalg.norm(u_reach_h)
+        R_hand_0 = np.column_stack([u_opp_h, u_reach_h, np.cross(u_opp_h, u_reach_h)])
+
+        # 4. Target frame R_target from t=0 object contact patch centers & normals
+        rest_rotation = _matrix_from_wxyz(self._rest_object_quaternion)
+        c_w = np.array(
+            [self._rest_object_position + rest_rotation @ patch.center for patch in self.patches]
+        )
+        n_w = np.array([rest_rotation @ patch.center_normal for patch in self.patches])
+        u_opp_t = 0.5 * (n_w[1] + n_w[2]) - n_w[0]
+        u_opp_t[2] = 0.0
+        u_opp_t /= np.linalg.norm(u_opp_t)
+        u_reach_t = np.array([0.0, 0.0, -1.0]) + 0.35 * u_opp_t
+        u_reach_t /= np.linalg.norm(u_reach_t)
+        u_opp_t = u_opp_t - np.dot(u_opp_t, u_reach_t) * u_reach_t
+        u_opp_t /= np.linalg.norm(u_opp_t)
+        R_target = np.column_stack([u_opp_t, u_reach_t, np.cross(u_opp_t, u_reach_t)])
+        c_mid_w = 0.5 * (c_w[0] + 0.5 * (c_w[1] + c_w[2]))
+
+        # 5. Closed-form wrist Euler angles + translation
+        R_B = self._wrist_body_rot
+        euler_xyz = Rotation.from_matrix(R_B.T @ (R_target @ R_hand_0.T) @ R_B).as_euler("XYZ")
+        euler_xyz = self._unwrap_wrist_euler(euler_xyz, np.zeros(3, dtype=float))
+        work_q[self._wrist_pos_adrs] = 0.0
+        work_q[self._wrist_rot_adrs] = euler_xyz
+        self.data.qpos[:] = work_q
+        mujoco.mj_forward(self.model, self.data)
+        p_pads_rot = self.data.site_xpos[self._pad_site_ids].copy()
+        p_gc_rot = 0.5 * (p_pads_rot[0] + 0.5 * (p_pads_rot[1] + p_pads_rot[2]))
+        q_pos = R_B.T @ (c_mid_w + np.array([0.0, 0.0, clearance_z]) - p_gc_rot)
+
+        # 6. Apply analytic hand pose + settled bowl pose and settle 50 steps
+        work_q[self._wrist_pos_adrs] = q_pos
+        work_q[self._wrist_rot_adrs] = euler_xyz
+        work_q[self.actuator_joint_qpos[6:]] = q_open[6:]
+        work_q[self.object_qpos_adr:self.object_qpos_adr + 3] = self._rest_object_position
+        work_q[self.object_qpos_adr + 3:self.object_qpos_adr + 7] = self._rest_object_quaternion
+        self.data.qpos[:] = work_q
+        self.data.qvel[:] = 0.0
+        self.data.ctrl[:] = work_q[self.actuator_joint_qpos]
+        for _ in range(50):
+            mujoco.mj_step(self.model, self.data)
+        mujoco.mj_forward(self.model, self.data)
+        if self._floor_object_contacts() == 0:
+            raise RuntimeError("Bowl did not remain supported under contact-prior pregrasp")
+        if self._hand_object_contacts()[0] != 0:
+            raise RuntimeError("Bowl contacted the contact-prior pregrasp hand while settling")
+        self._pre_grasp_q = self.data.qpos.copy()
+        self._canonical_pregrasp_palm_position = self.data.site_xpos[self.palm_site_id].copy()
+        self._canonical_pregrasp_palm_rotation = (
+            self.data.site_xmat[self.palm_site_id].reshape(3, 3).copy()
+        )
+        self._pre_grasp_lift = float(clearance_z)
+
+    def _build_canonical_reset(self):
+        self._init_wrist_metadata()
+        frame = self.pregrasp_frame
+        if self.pregrasp_mode == "contact-prior":
+            self._compute_analytic_pregrasp_q(frame)
+        else:
+            pre_grasp_q = self.reference_q[frame].copy()
+            self.data.qpos[:] = pre_grasp_q
+            self.data.qvel[:] = 0.0
+            self.data.ctrl[:] = pre_grasp_q[self.actuator_joint_qpos]
+            mujoco.mj_forward(self.model, self.data)
+            if self.pregrasp_clearance > 0.0:
+                palm_before = self.data.site_xpos[self.palm_site_id].copy()
+                jacobian = np.zeros((3, 3))
+                epsilon = 1e-5
+                for column, address in enumerate(self.actuator_joint_qpos[:3]):
+                    self.data.qpos[address] += epsilon
+                    mujoco.mj_forward(self.model, self.data)
+                    jacobian[:, column] = (
+                        self.data.site_xpos[self.palm_site_id] - palm_before
+                    ) / epsilon
+                    self.data.qpos[address] -= epsilon
+                mujoco.mj_forward(self.model, self.data)
+                delta = np.linalg.solve(
+                    jacobian, np.array([0.0, 0.0, self.pregrasp_clearance])
+                )
+                for joint, address in enumerate(self.actuator_joint_qpos[:3]):
+                    pre_grasp_q[address] += delta[joint]
+                self.data.qpos[:] = pre_grasp_q
+                self.data.qvel[:] = 0.0
+                self.data.ctrl[:] = pre_grasp_q[self.actuator_joint_qpos]
+            for actuator in range(self.model.nu):
+                self.data.ctrl[actuator] = self.data.qpos[self.actuator_joint_qpos[actuator]]
+            settle = int(round(2.0 / self.sim_dt))
+            for _ in range(settle):
+                mujoco.mj_step(self.model, self.data)
+            mujoco.mj_forward(self.model, self.data)
+            if self._floor_object_contacts() == 0:
+                raise RuntimeError("Bowl did not settle on the support surface")
+            if self._hand_object_contacts()[0] != 0:
+                raise RuntimeError("Bowl contacted the pre-grasp hand while settling")
+            self._pre_grasp_q = self.data.qpos.copy()
+            self._canonical_pregrasp_palm_position = self.data.site_xpos[self.palm_site_id].copy()
+            self._canonical_pregrasp_palm_rotation = (
+                self.data.site_xmat[self.palm_site_id].reshape(3, 3).copy()
+            )
+            self._pre_grasp_lift = self.pregrasp_clearance
+            self._rest_object_position = self.data.qpos[
+                self.object_qpos_adr:self.object_qpos_adr + 3
+            ].copy()
+            self._rest_object_quaternion = self.data.qpos[
+                self.object_qpos_adr + 3:self.object_qpos_adr + 7
+            ].copy()
+            self._rest_object_quaternion /= np.linalg.norm(self._rest_object_quaternion)
+
+        raw_position = self.reference_q[:, self.object_qpos_adr:self.object_qpos_adr + 3]
+        raw_quaternion = self.reference_q[:, self.object_qpos_adr + 3:self.object_qpos_adr + 7]
+        raw_rotation = np.array([_matrix_from_wxyz(q) for q in raw_quaternion])
+        initial_rotation = raw_rotation[frame]
+        rest_rotation = _matrix_from_wxyz(self._rest_object_quaternion)
+        alignment = rest_rotation @ initial_rotation.T
+        canonical_position = (
+            self._rest_object_position
+            + (alignment @ (raw_position - raw_position[frame]).T).T
+        )
+        canonical_rotation = np.array([alignment @ rotation for rotation in raw_rotation])
+        self._canonical_reference_position = canonical_position
+        self._canonical_reference_rotation = canonical_rotation
 
     def _unwrap_wrist_euler(self, angles, reference):
         unwrapped = np.empty(3, dtype=float)
@@ -476,6 +639,7 @@ class BowlContactEnv(gym.Env):
         self._episode_origin_rotation = _matrix_from_wxyz(self._episode_origin_quaternion)
         self._episode_yaw = dyaw
         self._episode_initial_z = float(self.data.xpos[self.object_body_id, 2])
+        self._episode_pregrasp_act_q = self.data.qpos[self.actuator_joint_qpos].copy()
         self._success_tracker.reset()
         self._success = False
         self._success_awarded = False
@@ -549,26 +713,35 @@ class BowlContactEnv(gym.Env):
         idx = self._reference_index()
         q = self.data.qpos[self.actuator_joint_qpos]
         q_ref = self._ref_q_episode[idx][self.actuator_joint_qpos]
-        joint_term = 1.0 - np.tanh(np.linalg.norm(q - q_ref))
         current_position = self.data.site_xpos[self.palm_site_id]
         current_rotation = self.data.site_xmat[self.palm_site_id].reshape(3, 3)
         raw_ref_position = self.palm_reference_position[idx]
+        raw_ref_rotation = self.palm_reference_rotation[idx]
         if self._sim_step < self.approach_sim_steps:
             alpha = min(
                 1.0, float(self._sim_step) / float(max(1, self.approach_sim_steps))
             )
+            q_ref = (1.0 - alpha) * self._episode_pregrasp_act_q + alpha * q_ref
             canonical_ref_position = (
                 (1.0 - alpha) * self._canonical_pregrasp_palm_position
                 + alpha * raw_ref_position
             )
+            slerp = Slerp(
+                [0.0, 1.0],
+                Rotation.from_matrix(
+                    np.stack([self._canonical_pregrasp_palm_rotation, raw_ref_rotation])
+                ),
+            )
+            canonical_ref_rotation = slerp(alpha).as_matrix()
         else:
             canonical_ref_position = raw_ref_position
-        ref_rotation = self.palm_reference_rotation[idx]
+            canonical_ref_rotation = raw_ref_rotation
+        joint_term = 1.0 - np.tanh(np.linalg.norm(q - q_ref))
         ref_position = (
             self._episode_origin_position
             + (_yaw_matrix(self._episode_yaw) @ (canonical_ref_position - self._rest_object_position))
         )
-        ref_rotation = _yaw_matrix(self._episode_yaw) @ ref_rotation
+        ref_rotation = _yaw_matrix(self._episode_yaw) @ canonical_ref_rotation
         position_term = 1.0 - np.tanh(np.linalg.norm(current_position - ref_position))
         rotation_term = 1.0 - np.tanh(_geodesic_angle(current_rotation, ref_rotation))
         return float(0.1 * joint_term + position_term + rotation_term)
@@ -672,6 +845,7 @@ class BowlContactEnv(gym.Env):
             origin_rotation=self._episode_origin_rotation,
         )
         hand_contacts, thumb_and_other = self._hand_object_contacts()
+        closure_telemetry = self._grasp_closure_telemetry()
         floor_contacts = self._floor_object_contacts()
         ho_pen_mm, self_pen_mm, floor_pen_mm = self._contact_penetrations_mm()
         max_finger_torque_nm = float(np.max(np.abs(self.data.actuator_force[6:])))
@@ -729,6 +903,10 @@ class BowlContactEnv(gym.Env):
         info.update(
             {
                 "max_finger_torque_nm": max_finger_torque_nm,
+                "thumb_force_n": float(closure_telemetry["thumb_force_n"]),
+                "other_finger_force_n": float(closure_telemetry["other_finger_force_n"]),
+                "opposition_cos": float(closure_telemetry["opposition_cos"]),
+                "opposed_closure": bool(closure_telemetry["opposed_closure"]),
                 "reward_follow": float(follow_term),
                 "reward_object": float(odom),
                 "reward_contact": float(contact_term),

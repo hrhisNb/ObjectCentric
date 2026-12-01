@@ -9,7 +9,7 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from sim.ppo_contact_env import REWARD_MODES, BowlContactEnv
+from sim.ppo_contact_env import PREGRASP_MODES, REWARD_MODES, BowlContactEnv
 from sim.ppo_contact_rewards import (
     StableLiftSuccessTracker,
     contact_track_gate,
@@ -167,7 +167,7 @@ def open_loop_trial(hand, frame, closure_fraction, video_path=None):
     }
 
 
-def reward_landscape(hand="allegro", rounds=100):
+def reward_landscape(hand="allegro", rounds=100, pregrasp_mode="spider"):
     def _world_dz_action(env, dz_m):
         action = np.zeros(env.model.nu, dtype=np.float32)
         delta_q = env._wrist_body_rot.T @ np.array([0.0, 0.0, float(dz_m)], dtype=float)
@@ -187,10 +187,19 @@ def reward_landscape(hand="allegro", rounds=100):
         by_mode = {}
         phys_summary = None
         for mode in REWARD_MODES:
-            env = BowlContactEnv(hand, mode, seed=0, randomize_reset=False)
+            env = BowlContactEnv(
+                hand,
+                mode,
+                seed=0,
+                randomize_reset=False,
+                pregrasp_mode=pregrasp_mode,
+            )
             env.reset(seed=0)
             init_fingers = env._ctrl_target[6:].copy()
             target_fingers_80 = init_fingers + 0.8 * (env.ctrl_high[6:] - init_fingers)
+            if hand == "allegro" and pregrasp_mode == "contact-prior":
+                # Keep abduction joints centered during open-loop pinch test
+                target_fingers_80[[0, 4, 8]] = 0.0
             ro_sum = rf_sum = rg_sum = rb_sum = rs_sum = tot_sum = gate_sum = 0.0
             airborne_steps = 0
             max_airborne_mm = 0.0
@@ -200,6 +209,9 @@ def reward_landscape(hand="allegro", rounds=100):
             max_self_pen_mm = 0.0
             max_floor_pen_mm = 0.0
             max_finger_torque_nm = 0.0
+            opposed_closure_steps = 0
+            airborne_opp_cos = []
+            airborne_pinch_forces = []
             success = False
             for step in range(1, rounds + 1):
                 action = step_action_fn(env, step, target_fingers_80)
@@ -215,12 +227,21 @@ def reward_landscape(hand="allegro", rounds=100):
                 max_self_pen_mm = max(max_self_pen_mm, float(info["hand_self_penetration_mm"]))
                 max_floor_pen_mm = max(max_floor_pen_mm, float(info["hand_floor_penetration_mm"]))
                 max_finger_torque_nm = max(max_finger_torque_nm, float(info["max_finger_torque_nm"]))
+                if bool(info.get("opposed_closure", False)):
+                    opposed_closure_steps += 1
                 lift_mm = 1000.0 * float(info["lift_m"])
                 max_lift_mm = max(max_lift_mm, lift_mm)
                 final_lift_mm = lift_mm
                 if int(info["floor_object_contacts"]) == 0:
                     airborne_steps += 1
                     max_airborne_mm = max(max_airborne_mm, lift_mm)
+                    airborne_opp_cos.append(float(info.get("opposition_cos", 0.0)))
+                    airborne_pinch_forces.append(
+                        min(
+                            float(info.get("thumb_force_n", 0.0)),
+                            float(info.get("other_finger_force_n", 0.0)),
+                        )
+                    )
                 success = success or bool(info["success"])
             env.close()
             by_mode[mode] = {
@@ -241,10 +262,20 @@ def reward_landscape(hand="allegro", rounds=100):
                     "max_self_pen_mm": float(max_self_pen_mm),
                     "max_floor_pen_mm": float(max_floor_pen_mm),
                     "max_finger_torque_nm": float(max_finger_torque_nm),
+                    "opposed_closure_steps": int(opposed_closure_steps),
+                    "mean_opposition_cos": float(np.mean(airborne_opp_cos))
+                    if airborne_opp_cos
+                    else 0.0,
+                    "mean_pinch_force_n": float(np.mean(airborne_pinch_forces))
+                    if airborne_pinch_forces
+                    else 0.0,
                     "mean_track_gate": float(gate_sum / rounds),
                     "success": bool(success),
                 }
         return {"scenario": name, "physics": phys_summary, "by_mode": by_mode}
+
+    descent_steps = 8 if pregrasp_mode == "contact-prior" else 7
+    settle_end = 8 if pregrasp_mode == "contact-prior" else 14
 
     def act_untouched(env, step, target_f):
         return _world_dz_action(env, 0.01)
@@ -266,9 +297,9 @@ def reward_landscape(hand="allegro", rounds=100):
         return action
 
     def act_real_lift_15cm(env, step, target_f):
-        if step <= 7:
+        if step <= descent_steps:
             return _world_dz_action(env, -0.01)
-        if step <= 14:
+        if step <= settle_end:
             return np.zeros(env.model.nu, dtype=np.float32)
         if step <= 30:
             return _finger_close_action(env, target_f)
@@ -279,9 +310,9 @@ def reward_landscape(hand="allegro", rounds=100):
         return _finger_close_action(env, target_f)
 
     def act_real_lift_30cm(env, step, target_f):
-        if step <= 7:
+        if step <= descent_steps:
             return _world_dz_action(env, -0.01)
-        if step <= 14:
+        if step <= settle_end:
             return np.zeros(env.model.nu, dtype=np.float32)
         if step <= 30:
             return _finger_close_action(env, target_f)
@@ -292,7 +323,7 @@ def reward_landscape(hand="allegro", rounds=100):
         return _finger_close_action(env, target_f)
 
     def act_adversarial_crush(env, step, target_f):
-        if step <= 7:
+        if step <= descent_steps:
             return _world_dz_action(env, -0.01)
         action = np.zeros(env.model.nu, dtype=np.float32)
         if step >= 15:
@@ -352,6 +383,7 @@ def reward_landscape(hand="allegro", rounds=100):
 
     return {
         "hand": hand,
+        "pregrasp_mode": pregrasp_mode,
         "rounds": int(rounds),
         "scenarios": scenarios,
         "checks": checks,
@@ -363,9 +395,15 @@ def main():
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--landscape-only", action="store_true")
     parser.add_argument("--hand", choices=["inspire", "allegro"], default="allegro")
+    parser.add_argument("--pregrasp-mode", choices=PREGRASP_MODES, default="spider")
     args = parser.parse_args()
     if args.landscape_only:
-        print(json.dumps(reward_landscape(hand=args.hand), indent=2))
+        print(
+            json.dumps(
+                reward_landscape(hand=args.hand, pregrasp_mode=args.pregrasp_mode),
+                indent=2,
+            )
+        )
         return
     output = output_dir()
     output.mkdir(parents=True, exist_ok=True)
@@ -374,7 +412,9 @@ def main():
         "physics": {},
         "official_forward": {},
         "open_loop": {},
-        "reward_landscape": reward_landscape(hand=args.hand),
+        "reward_landscape": reward_landscape(
+            hand=args.hand, pregrasp_mode=args.pregrasp_mode
+        ),
     }
     for hand in ("inspire", "allegro"):
         report["physics"][hand] = physics_summary(hand)

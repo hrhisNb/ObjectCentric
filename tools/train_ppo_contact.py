@@ -23,17 +23,18 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor
 
-from sim.ppo_contact_env import REWARD_MODES, BowlContactEnv
+from sim.ppo_contact_env import PREGRASP_MODES, REWARD_MODES, BowlContactEnv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_env(hand, reward_mode, seed, randomize_reset=True):
+def _make_env(hand, reward_mode, seed, randomize_reset=True, pregrasp_mode="spider"):
     return BowlContactEnv(
         hand=hand,
         reward_mode=reward_mode,
         seed=seed,
         randomize_reset=randomize_reset,
+        pregrasp_mode=pregrasp_mode,
     )
 
 
@@ -113,6 +114,9 @@ def summarize_evaluation(results):
     max_self_pens = np.array([item["max_self_penetration_mm"] for item in results], dtype=float)
     max_floor_pens = np.array([item["max_floor_penetration_mm"] for item in results], dtype=float)
     max_torques = np.array([item["max_finger_torque_nm"] for item in results], dtype=float)
+    opposed_steps = np.array([item["opposed_closure_steps"] for item in results], dtype=float)
+    mean_opp_cos = np.array([item["mean_opposition_cos"] for item in results], dtype=float)
+    mean_pinch_forces = np.array([item["mean_pinch_force_n"] for item in results], dtype=float)
     dropped = int(sum(item["success_then_dropped"] for item in results))
     return {
         "episodes": total,
@@ -140,6 +144,11 @@ def summarize_evaluation(results):
         "max_floor_penetration_mm_max": float(np.max(max_floor_pens)) if total else 0.0,
         "max_finger_torque_nm_median": float(np.median(max_torques)) if total else 0.0,
         "max_finger_torque_nm_max": float(np.max(max_torques)) if total else 0.0,
+        "opposed_closure_steps_mean": float(np.mean(opposed_steps)) if total else 0.0,
+        "opposed_closure_steps_median": float(np.median(opposed_steps)) if total else 0.0,
+        "mean_opposition_cos_median": float(np.median(mean_opp_cos)) if total else 0.0,
+        "mean_opposition_cos_min": float(np.min(mean_opp_cos)) if total else 0.0,
+        "mean_pinch_force_n_median": float(np.median(mean_pinch_forces)) if total else 0.0,
         "max_lift_mm_mean": float(np.mean(max_lifts_mm)) if total else 0.0,
         "max_lift_mm_median": float(np.median(max_lifts_mm)) if total else 0.0,
         "max_lift_mm_min": float(np.min(max_lifts_mm)) if total else 0.0,
@@ -158,13 +167,22 @@ def summarize_evaluation(results):
     }
 
 
-def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_reset=True):
+def evaluate(
+    model,
+    hand,
+    reward_mode,
+    eval_seeds,
+    video_path=None,
+    randomize_reset=True,
+    pregrasp_mode="spider",
+):
     env = BowlContactEnv(
         hand=hand,
         reward_mode=reward_mode,
         seed=eval_seeds[0],
         randomize_reset=randomize_reset,
         render_mode=None,
+        pregrasp_mode=pregrasp_mode,
     )
     results = []
     for seed in eval_seeds:
@@ -178,6 +196,9 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
         max_self_pen_mm = 0.0
         max_floor_pen_mm = 0.0
         max_finger_torque_nm = 0.0
+        opposed_closure_steps = 0
+        airborne_opp_cos = []
+        airborne_pinch_forces = []
         contact_steps = 0
         control_steps = 0
         success = False
@@ -201,9 +222,18 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
             max_self_pen_mm = max(max_self_pen_mm, float(info["hand_self_penetration_mm"]))
             max_floor_pen_mm = max(max_floor_pen_mm, float(info["hand_floor_penetration_mm"]))
             max_finger_torque_nm = max(max_finger_torque_nm, float(info["max_finger_torque_nm"]))
+            if bool(info.get("opposed_closure", False)):
+                opposed_closure_steps += 1
             if int(info["floor_object_contacts"]) == 0:
                 airborne_steps += 1
                 max_airborne_lift_mm = max(max_airborne_lift_mm, 1000.0 * lift)
+                airborne_opp_cos.append(float(info.get("opposition_cos", 0.0)))
+                airborne_pinch_forces.append(
+                    min(
+                        float(info.get("thumb_force_n", 0.0)),
+                        float(info.get("other_finger_force_n", 0.0)),
+                    )
+                )
             contact_steps += int(info["hand_object_contacts"] > 0)
             reward_object_sum += float(info["reward_object"])
             reward_follow_sum += float(info["reward_follow"])
@@ -238,6 +268,13 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
                 "max_self_penetration_mm": float(max_self_pen_mm),
                 "max_floor_penetration_mm": float(max_floor_pen_mm),
                 "max_finger_torque_nm": float(max_finger_torque_nm),
+                "opposed_closure_steps": int(opposed_closure_steps),
+                "mean_opposition_cos": float(np.mean(airborne_opp_cos))
+                if airborne_opp_cos
+                else 0.0,
+                "mean_pinch_force_n": float(np.mean(airborne_pinch_forces))
+                if airborne_pinch_forces
+                else 0.0,
                 "success_then_dropped": bool(
                     success
                     and post_success_min_lift is not None
@@ -276,6 +313,7 @@ def evaluate(model, hand, reward_mode, eval_seeds, video_path=None, randomize_re
             seed=best_seed,
             randomize_reset=randomize_reset,
             render_mode="rgb_array",
+            pregrasp_mode=pregrasp_mode,
         )
         try:
             observation, _ = render_env.reset(seed=best_seed)
@@ -339,6 +377,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--hand", choices=["inspire", "allegro"], default="inspire")
     parser.add_argument("--reward-mode", choices=REWARD_MODES, required=True)
+    parser.add_argument("--pregrasp-mode", choices=PREGRASP_MODES, default="spider")
     parser.add_argument("--total-timesteps", type=int, default=50000)
     parser.add_argument("--n-envs", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
@@ -374,7 +413,14 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     factories = [
-        partial(_make_env, args.hand, args.reward_mode, args.seed * 100 + rank, randomize_reset)
+        partial(
+            _make_env,
+            args.hand,
+            args.reward_mode,
+            args.seed * 100 + rank,
+            randomize_reset,
+            args.pregrasp_mode,
+        )
         for rank in range(args.n_envs)
     ]
     venv = VecMonitor(SubprocVecEnv(factories, start_method="spawn"))
@@ -420,6 +466,7 @@ def main():
         eval_seeds,
         video_path,
         randomize_reset=randomize_reset,
+        pregrasp_mode=args.pregrasp_mode,
     )
     aggregate = summarize_evaluation(evaluation)
     aggregate["n_updates"] = n_updates
@@ -427,6 +474,7 @@ def main():
     summary = {
         "hand": args.hand,
         "reward_mode": args.reward_mode,
+        "pregrasp_mode": args.pregrasp_mode,
         "seed": args.seed,
         "randomize_reset": bool(randomize_reset),
         "total_timesteps": args.total_timesteps,

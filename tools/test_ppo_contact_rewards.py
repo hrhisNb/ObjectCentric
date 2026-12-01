@@ -58,16 +58,16 @@ class ContactRewardTest(unittest.TestCase):
             [[0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0]],
         )
         self.assertAlmostEqual(float(result.distances[0]), 0.05, delta=1e-4)
-        self.assertAlmostEqual(float(result.reward), 1.2658, delta=0.02)
-        self.assertLess(float(result.reward), 1.4)
+        self.assertAlmostEqual(float(result.reward), 0.5537, delta=0.02)
+        self.assertLess(float(result.reward), 0.65)
 
     def test_100mm_hover_has_no_far_distance_dead_zone(self):
         result = self.evaluate(
             [[0.0, 0.0, 0.10]] * 3,
             [[0.0, 0.0, -1.0]] * 3,
         )
-        self.assertAlmostEqual(float(result.reward), 0.8974, delta=0.02)
-        self.assertGreater(float(result.reward), 0.8)
+        self.assertAlmostEqual(float(result.reward), 0.3227, delta=0.02)
+        self.assertGreater(float(result.reward), 0.25)
 
     def test_surface_contact_inside_patch_is_near_two(self):
         result = self.evaluate(
@@ -96,12 +96,12 @@ class ContactRewardTest(unittest.TestCase):
             [[0.0, 0.0, 0.0005]] * 3,
             [[0.0, 0.0, 1.0]] * 3,
         )
-        self.assertAlmostEqual(float(result.reward), 1.0, delta=0.02)
+        self.assertAlmostEqual(float(result.reward), 0.4716, delta=0.02)
         aligned = self.evaluate(
             [[0.0, 0.0, 0.0005]] * 3,
             [[0.0, 0.0, -1.0]] * 3,
         )
-        self.assertGreater(float(aligned.reward), float(result.reward) + 0.9)
+        self.assertGreater(float(aligned.reward), float(result.reward) + 1.4)
 
     def test_sampled_patch_is_inside_region_and_unit_normals(self):
         self.assertEqual(self.patch.points.shape, (96, 3))
@@ -113,17 +113,24 @@ class ContactRewardTest(unittest.TestCase):
             np.linalg.norm(self.patch.normals, axis=1), 1.0, atol=1e-9
         )
 
-    def test_thumb_carries_half_weight_and_outer_fingers_quarter_each(self):
+    def test_synergy_kernel_strongly_prefers_opposed_inner_and_outer_contact(self):
         far = [0.0, 0.0, 0.20]
+        mid = [0.0, 0.0, 0.035]
         near = [0.0, 0.0, 0.0005]
         good_n = [0.0, 0.0, -1.0]
         bad_n = [0.0, 0.0, 1.0]
-        base = self.evaluate([far, far, far], [bad_n, bad_n, bad_n]).reward
-        thumb_only = self.evaluate([near, far, far], [good_n, bad_n, bad_n]).reward
+        both = self.evaluate([near, near, near], [good_n, good_n, good_n]).reward
+        outer_only = self.evaluate([far, near, near], [bad_n, good_n, good_n]).reward
+        inner_only = self.evaluate([near, far, far], [good_n, bad_n, bad_n]).reward
+        thumb_hover_outer_touch = self.evaluate([mid, near, near], [good_n, good_n, good_n]).reward
         index_only = self.evaluate([far, near, far], [bad_n, good_n, bad_n]).reward
         middle_only = self.evaluate([far, far, near], [bad_n, bad_n, good_n]).reward
         self.assertAlmostEqual(index_only, middle_only, delta=1e-6)
-        self.assertAlmostEqual(thumb_only - base, 2.0 * (index_only - base), delta=1e-4)
+        self.assertAlmostEqual(inner_only, outer_only, delta=1e-6)
+        self.assertLess(outer_only, 0.85)
+        self.assertLess(thumb_hover_outer_touch, 1.35)
+        self.assertGreater(both, outer_only + 1.1)
+        self.assertGreater(both, thumb_hover_outer_touch + 0.6)
 
 
 class ContactTermsTest(unittest.TestCase):

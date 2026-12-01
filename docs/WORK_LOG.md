@@ -2,7 +2,65 @@
 
 > 记录实际发生的数据处理、实测数字与产物路径。倒序，新在上。
 
-> **最新实验状态（2026-11-30）**
+> **最新实验状态（2026-12-01）**
+> - **M1.6（路线 C：纯接触协同核 + 远/中节过滤 + `--pregrasp-mode {spider, contact-prior}` 串行对照）已完成 C-1 与 C-2 第一关，触发 Go/No-Go 门禁（未进 C-2 第二关）**：
+>   - **接口提纯与物理验证全绿**：`sim/ppo_contact_rewards.py` 升级为纯几何内外协同核（`broad 0.35 + near 0.65 * align`，`0.5*(r_in+r_out) + r_in*r_out`）；`sim/ppo_contact_env.py` 修复 `_hand_object_contacts()` 排除手掌/基座/基节误判，新增独立只读力闭合遥测（不进奖励/成功门），手腕旋转步长放宽至 `0.10 rad`，新增零 IK/零 MANO 闭式 `--pregrasp-mode contact-prior` 并升级 `_robot_follow_reward()` 线性+Slerp 插值。单测 **49/49**（`.venv-ppo`）+ **14/14**（`.venv-spider`）、`preflight_ppo_contact.py`（`pass=true`）及三组 6 轨迹反事实景观（`allegro/spider`, `allegro/contact-prior`, `inspire/contact-prior`）**100% PASS**。
+>   - **Step C-1（`spider` 原初态，Allegro 固定初态 300k，3 局）**：协同核显著促成真实力闭合（`opposed_closure_steps = 79 / 85`、`mean_opp_cos = 0.620 / 0.852`、`pinch = 24.7 / 68.7 N`、`ho_pen <= 2.91 mm`），但两组成功率均为 **0/3**（`max_air_lift = 20.2 / 47.1 mm`、`train_succ = 0`），按路线 C 触发**分支 2（C-1 证伪）**。
+>   - **Step C-2 第一关（`contact-prior` 预抓取，Allegro 固定初态 300k，3 局）**：`soft-region` 以几乎零穿透（`max_ho_pen = 0.57 mm, p95 = 0.00 mm, self_pen = 0.14 mm`）实现 **`88/100` 步稳定力闭合**（`cos = 0.85–1.00`, `103–213 N` 对捏），`exact-point` 实现 **`89/100` 步力闭合**（`cos = 0.973`, `pinch = 105 N`），但两组成功率仍为 **0/3**（`train_succ = 0`），按门禁停止未进第二关。逐 10 步诊断定位新瓶颈：**策略已完全学会下探与无穿模力闭合捏碗，但 `t=30..100` 停在 `pdz = -95 ~ -118 mm` 侧倾碗 `24°` 蹭 `R_o ≈ 0.58–0.66 / 步`（总分 `129–139`），增量位置控制在纯随机探索下未跨过“从下探反转为连续向上抬升 100 mm”的动作切换门槛**。
+
+---
+
+## 2026-12-01 星期二 · M1.6（路线 C）：纯接触接口提纯 + C-1（原初态证伪）/ C-2（接触法向预抓取）串行对照
+
+### 做了什么
+
+1. **纯接触奖励协同核（`D:\ObjectCentric\sim\ppo_contact_rewards.py`）**：
+   - 将 `contact_reward` 单指核收紧近场并保留远场梯度（`broad = 0.35*(1-tanh(3d))`, `near = 0.65*(1-tanh(25d))`），内外侧聚合升级为协同核 `0.5*(r_inner + r_outer) + r_inner * r_outer`（满分仍 `2.0`），不引入任何力或任务先验；`object_follow_reward`、`contact_track_gate` 与 `+15/+4` 成功门保持 100% 不变。
+2. **远/中节接触过滤、只读力闭合遥测与双模式预抓取（`D:\ObjectCentric\sim\ppo_contact_env.py`）**：
+   - `_hand_object_contacts()` 中 `thumb_and_other` 仅统计手指远/中节（排除 `palm`、`*_base`、`_2`、`_thumb_3`），保持原二值语义不加力/余弦门槛；`hand_object` 仍覆盖全部手部几何体。
+   - 新增独立只读 `_grasp_closure_telemetry()`（经 `mj_contactForce` 汇总世界系 `thumb_force_n` / `other_finger_force_n` / `opposition_cos` / `opposed_closure` 写入 `info`，绝不参与奖励或成功门）。
+   - 手腕旋转步长 `action_scale[3:6]` 从 `0.05` 放宽至 `0.10 rad`；新增 `pregrasp_mode`（`spider` / `contact-prior`）与零 IK/零 MANO 闭式 `_compute_analytic_pregrasp_q()`；`_robot_follow_reward()` 缓冲期对 `q_ref`、`palm_pos` 线性插值并对 `palm_rot` 做 Slerp 插值。
+3. **测试、诊断与训练脚本同步升级**：
+   - `tools/test_ppo_contact_rewards.py` 与 `tools/test_ppo_contact_env.py` 按 TDD 先红后绿新增协同核、远/中节过滤、只读力闭合遥测及 `contact-prior` 双手静置/SE(2)/四模式同观测测试；
+   - `tools/train_ppo_contact.py` 与 `tools/diagnose_ppo_grasp.py` 接入 `--pregrasp-mode` 与只读力闭合诊断汇总字段。
+
+### 验证闸门实测（全部 PASS）
+
+- 单元测试：`.venv-ppo` **49/49 OK**；`.venv-spider` `tools.test_object_contact` **14/14 OK**。
+- 预检门（`D:\ObjectCentric\docs\logs\ppo_contact_preflight.json`，`pass=true`）：3 s 静置漂移 `4.66e-14 / 3.58e-14 mm`（0 接触）；20 种子 SE(2) `pad_err = 2.51e-13 / 1.62e-13 mm`、`rf_t0 = 2.10`、`rf_spread = 1.33e-15 / 8.88e-16`；奖励耗时 `40.61 / 40.24 µs`；8-env 吞吐 **`2217.7 / 2285.0 sps`**。
+- 三组 6 轨迹反事实景观（`--landscape-only`）全部满足单调性、`lift15 - floor_pin > 100` 与 `pen <= 4.0 mm` 硬断言：
+  - `allegro / spider`：`real_lift_30cm` 离地 `78` 步、`341.7 mm`、`ho_pen=0.51 mm`、`opp_steps=71`、`opp_cos=0.837`、`lift15 - floor_pin = +232.0 ~ +242.6`；
+  - `allegro / contact-prior`：`real_lift_30cm` 离地 `81` 步、`333.2 mm`、`ho_pen=0.14 mm`、`opp_steps=71`、`opp_cos=0.874`、`lift15 - floor_pin = +280.3 ~ +288.1`；
+  - `inspire / contact-prior`：`real_lift_30cm` 离地 `76` 步、`308.9 mm`、`ho_pen=0.00 mm`、`opp_steps=77`、`opp_cos=0.973`、`lift15 - floor_pin = +246.5 ~ +247.2`。
+
+### Step C-1 与 Step C-2 第一关实测对比（Allegro 固定初态 `--no-randomize-reset`，300k 步，`eval_episodes=3`）
+
+> 统计量定义：成功率括号内为 95% Wilson CI；离地步数为评估回合中位数（步）；最大离地抬升为完全离地步内质心抬升中位数（mm）；倾角为末帧中位数（deg）；穿透为全评估最大单步穿透（mm）与单回合 p95 中位数（mm）；力矩为峰值手指力矩最大值（N·m）；力闭合诊断三项分别为整回合 `opposed_closure` 步数中位数、离地步内 `opposition_cos` 中位数与离地步内最小侧夹持力 `min(f_thumb, f_other)` 中位数（N，无离地步记 `0.0`）。
+
+| 阶段 / 预抓模式 / 奖励组 | 成功率（95% Wilson CI） | 离地步数（步） | 最大离地抬升（mm） | 终态倾角（deg） | 手-碗穿透 最大 / p95（mm） | 跨指 / 手-地穿透最大（mm） | 峰值力矩（N·m） | 力闭合步数 / `opp_cos` / 对捏力（N） | `R_o` / `R_geom` / `R_bin` / `R_succ` / `R_total` | `train_succ` |
+|---|---|---:|---:|---:|---|---:|---:|---|---|---:|
+| **C-1 `spider` · `exact-point`** | **0/3** (`0%`, `[0%, 56.1%]`) | 5.0 | 20.2 | 32.2 | `2.85 / 0.21` | `1.25 / 0.00` | 3.00 | `79.0` / `0.620` / `24.7` | `0.234 / 0.500 / 0.476 / 0.000 / 1.209` | 0 |
+| **C-1 `spider` · `soft-region`** | **0/3** (`0%`, `[0%, 56.1%]`) | 17.0 | 47.1 | 72.3 | `2.91 / 1.47` | `0.00 / 0.00` | 3.00 | `85.0` / `0.852` / `68.7` | `0.001 / 0.646 / 0.493 / 0.000 / 1.140` | 0 |
+| **C-2 `contact-prior` · `exact-point`** | **0/3** (`0%`, `[0%, 56.1%]`) | 4.0 | 18.5 | 24.9 | `4.26 / 0.00` | `0.00 / 0.00` | 3.00 | `89.0` / `0.973` / `105.0` | `0.368 / 0.456 / 0.465 / 0.000 / 1.289` | 0 |
+| **C-2 `contact-prior` · `soft-region`** | **0/3** (`0%`, `[0%, 56.1%]`) | 0.0 | 0.0（总抬升 `16.6`） | 24.1 | `0.57 / 0.00` | `0.14 / 0.00` | 3.00 | `88.0` / `0.000`（离地0步；触地期 `0.85–1.00`） / `0.0` | `0.406 / 0.540 / 0.446 / 0.000 / 1.392` | 0 |
+
+### Go/No-Go 逐 10 步物理日志诊断（未进 C-2 第二关）
+
+- **C-1 证伪**：协同核在 `spider` 原初态下已将力闭合从 M1.5 的未闭合提升至 `79–85` 步，但因未达 `>= 2/3` 成功与 `>= 100 mm` 离地抬升，按路线 C 进入 C-2。
+- **C-2 第一关关键发现**（`seed=10000` 逐 10 步回放）：
+  - `soft-region` 在 `t=10` 已下探至 `pdz = -79.4 mm`，`t=20..100` 持续保持 **`88/100` 步真实对捏力闭合**（`ft = 138–213 N`, `fo = 103–159 N`, `cos = 0.85–1.00`, `ho_pen = 0.00 mm`），`exact-point` 亦保持 **`89/100` 步力闭合**（`cos = 0.73–0.96`）；
+  - 然而 `t=30..100` 手腕始终停在 `pdz = -95 ~ -118 mm` 未向上抬升，仅靠把碗倾斜 `24°`（质心抬升 `15 mm`）即每步拿到 `R_o = 0.51–0.66`，叠加 `t=1..20` 学到的强烈向下增量控制与 `train_succ = 0`，纯随机探索未越过“从下探反转为连续上提 100 mm”的动作切换门槛。
+
+### 双视角 MP4 视频产物（均已校验 `1280×480`、101 帧、H.264、非静帧）
+
+- C-1 `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m16_c1_spider_fixedreset_s0_steps300k\exact-point\policy_rollout.mp4`（386.1 KB，帧差均值 `2.75`）
+- C-1 `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m16_c1_spider_fixedreset_s0_steps300k\soft-region\policy_rollout.mp4`（332.7 KB，帧差均值 `2.21`）
+- C-2 `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m16_c2_prior_fixedreset_s0_steps300k\exact-point\policy_rollout.mp4`（307.6 KB，帧差均值 `1.69`）
+- C-2 `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m16_c2_prior_fixedreset_s0_steps300k\soft-region\policy_rollout.mp4`（266.6 KB，帧差均值 `1.43`）
+
+---
+
+> **历史实验状态（2026-11-30）**
 > - **M1.5 内存层物理去穿模重构已完成，穿透彻底清零，但第一关触发 Go/No-Go 门禁（未进第二关）**：
 >   - 内存编译层（`sim/pad_contact.py`）完成 18 片 FPS-Voronoi 视觉凸分解、补齐基座碰撞盒、启用手-物/手-地/物-地原生广相与跨指自碰撞、手指伺服限幅 `3.0 N·m` / `gain=40` / `armature=0.02`；`sim/ppo_contact_env.py` 新增手指抗积分饱和（`±0.10 rad`）、`<= 4.0 mm` 穿透硬门禁与 `1280×480` 左右双视角渲染；密集奖励公式 100% 冻结未改。
 >   - **验证闸门全绿**：单测 **46/46**（`.venv-ppo`）+ **14/14**（`.venv-spider` `test_object_contact`）全过；`preflight_ppo_contact.py` 双手四道门禁全绿（8-env 吞吐 `2755 / 3118 sps`）；6 条真物理轨迹（含 `adversarial_crush`）全部通过 `<= 4.0 mm` 穿透与单调性硬断言（`real_lift_30cm` 实测离地 `341.7 mm`、手-碗穿透仅 `0.51 mm`）。

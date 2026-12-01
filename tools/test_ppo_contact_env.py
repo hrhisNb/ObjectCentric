@@ -391,6 +391,141 @@ class ContactEnvironmentTest(unittest.TestCase):
         finally:
             env.close()
 
+    def test_thumb_and_other_excludes_palm_base_and_proximal_links(self):
+        env = BowlContactEnv(hand="allegro", reward_mode="soft-region", seed=0, randomize_reset=False)
+        try:
+            env.reset(seed=0)
+            obj_geom = int(np.flatnonzero(env._object_geom)[0])
+            thumb_tip = env.model.geom("collision_hand_right_thumb_0").id
+            index_tip = env.model.geom("collision_hand_right_index_0").id
+            palm_geom = env.model.geom("collision_hand_right_palm_0").id
+            index_prox = env.model.geom("collision_hand_right_index_2").id
+            index_base = env.model.geom("collision_hand_right_index_base").id
+            thumb_base = env.model.geom("collision_hand_right_thumb_3").id
+
+            def eval_pairs(pairs):
+                class _FakeContact:
+                    geom = np.asarray(pairs, dtype=int)
+
+                class _FakeData:
+                    ncon = len(pairs)
+                    contact = _FakeContact()
+
+                with patch.object(env, "data", _FakeData()):
+                    return env._hand_object_contacts()
+
+            # Palm / base / proximal links count toward hand_object, but NEVER trigger thumb_and_other
+            self.assertEqual(eval_pairs([[thumb_tip, obj_geom], [palm_geom, obj_geom]]), (2, False))
+            self.assertEqual(eval_pairs([[thumb_tip, obj_geom], [index_prox, obj_geom]]), (2, False))
+            self.assertEqual(eval_pairs([[thumb_tip, obj_geom], [index_base, obj_geom]]), (2, False))
+            self.assertEqual(eval_pairs([[thumb_base, obj_geom], [index_tip, obj_geom]]), (2, False))
+            # True distal/middle links trigger thumb_and_other
+            self.assertEqual(eval_pairs([[thumb_tip, obj_geom], [index_tip, obj_geom]]), (2, True))
+        finally:
+            env.close()
+
+    def test_step_exposes_readonly_closure_telemetry_without_changing_binary_reward(self):
+        env = BowlContactEnv(hand="allegro", reward_mode="soft-region", seed=0, randomize_reset=False)
+        try:
+            env.reset(seed=0)
+            self.assertAlmostEqual(float(env.action_scale[3]), 0.10, delta=1e-9)
+            self.assertAlmostEqual(float(env.action_scale[4]), 0.10, delta=1e-9)
+            self.assertAlmostEqual(float(env.action_scale[5]), 0.10, delta=1e-9)
+            with patch.object(env, "_hand_object_contacts", return_value=(2, True)), \
+                 patch.object(
+                     env,
+                     "_grasp_closure_telemetry",
+                     return_value={
+                         "thumb_force_n": 0.2,
+                         "other_finger_force_n": 0.1,
+                         "opposition_cos": 0.0,
+                         "opposed_closure": False,
+                     },
+                 ):
+                _, _, _, _, info = env.step(np.zeros(env.action_space.shape, dtype=np.float32))
+            self.assertAlmostEqual(float(info["reward_contact_binary"]), 1.0, delta=1e-9)
+            self.assertAlmostEqual(float(info["thumb_force_n"]), 0.2, delta=1e-9)
+            self.assertAlmostEqual(float(info["other_finger_force_n"]), 0.1, delta=1e-9)
+            self.assertAlmostEqual(float(info["opposition_cos"]), 0.0, delta=1e-9)
+            self.assertFalse(bool(info["opposed_closure"]))
+        finally:
+            env.close()
+
+    def test_contact_prior_pregrasp_passes_stability_se2_and_same_obs_for_both_hands(self):
+        with self.assertRaises(ValueError):
+            BowlContactEnv(hand="allegro", reward_mode="soft-region", pregrasp_mode="invalid")
+
+        for hand in ("allegro", "inspire"):
+            env = BowlContactEnv(
+                hand=hand,
+                reward_mode="paper-Rf",
+                seed=0,
+                randomize_reset=False,
+                pregrasp_mode="contact-prior",
+            )
+            try:
+                obs_canon, info0 = env.reset(seed=0)
+                self.assertEqual(int(info0["hand_object_contacts"]), 0, msg=hand)
+                self.assertGreater(int(info0["floor_object_contacts"]), 0, msg=hand)
+                self.assertGreater(float(env._robot_follow_reward()), 2.08, msg=hand)
+
+                # 3 s static stability
+                origin = env.data.xpos[env.object_body_id].copy()
+                hand_contacts = 0
+                for _ in range(env.max_control_steps):
+                    _, _, terminated, truncated, info = env.step(
+                        np.zeros(env.action_space.shape, dtype=np.float32)
+                    )
+                    hand_contacts += int(info["hand_object_contacts"])
+                    if terminated or truncated:
+                        break
+                drift = float(np.linalg.norm(env.data.xpos[env.object_body_id] - origin))
+                self.assertLess(drift, 0.01, msg=f"{hand} drift={drift}")
+                self.assertEqual(hand_contacts, 0, msg=hand)
+
+                # 20-seed SE(2) equivariance
+                env.reset(seed=0)
+                pos0, rot0 = env._current_object_pose()
+                pads_canon, _ = env._pad_local(pos0, rot0)
+                env.randomize_reset = True
+                max_pad_err_mm = 0.0
+                rf_values = []
+                for seed in range(20):
+                    obs, info = env.reset(seed=seed)
+                    self.assertEqual(int(info["hand_object_contacts"]), 0, msg=f"{hand} seed={seed}")
+                    self.assertGreater(int(info["floor_object_contacts"]), 0, msg=f"{hand} seed={seed}")
+                    pos, rot = env._current_object_pose()
+                    pads, _ = env._pad_local(pos, rot)
+                    err_mm = float(np.max(np.linalg.norm(pads - pads_canon, axis=1)) * 1000.0)
+                    max_pad_err_mm = max(max_pad_err_mm, err_mm)
+                    rf_values.append(float(env._robot_follow_reward()))
+                    self.assertLess(
+                        float(np.max(np.abs(obs[-15:] - obs_canon[-15:]))),
+                        1e-3,
+                        msg=f"{hand} seed={seed}",
+                    )
+                self.assertLess(max_pad_err_mm, 0.1, msg=f"{hand} pad_err={max_pad_err_mm}")
+                self.assertLess(max(rf_values) - min(rf_values), 1e-5, msg=hand)
+            finally:
+                env.close()
+
+            # All four reward modes share identical initial observation under contact-prior
+            mode_obs = []
+            for mode in REWARD_MODES:
+                m_env = BowlContactEnv(
+                    hand=hand,
+                    reward_mode=mode,
+                    seed=7,
+                    pregrasp_mode="contact-prior",
+                )
+                try:
+                    obs, _ = m_env.reset(seed=7)
+                    mode_obs.append(obs)
+                finally:
+                    m_env.close()
+            for obs in mode_obs[1:]:
+                np.testing.assert_allclose(obs, mode_obs[0], atol=0.0, rtol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
