@@ -44,6 +44,8 @@ PREGRASP_MODES = ("spider", "contact-prior")
 FINGERS = ("thumb", "index", "middle")
 PREGRASP_FRAME_BY_HAND = {"inspire": 29, "allegro": 46}
 PREGRASP_CLEARANCE_BY_HAND = {"inspire": 0.0, "allegro": 0.075}
+MAX_WRIST_POS_LAG_M = 0.035
+MAX_WRIST_ROT_LAG_RAD = 0.25
 MAX_FINGER_CTRL_LAG_RAD = 0.10
 MAX_CLEAN_PENETRATION_MM = 4.0
 
@@ -163,8 +165,14 @@ class BowlContactEnv(gym.Env):
         )
         action_scale = np.array([0.01, 0.01, 0.01, 0.10, 0.10, 0.10] + [0.08] * (self.model.nu - 6))
         self.action_scale = action_scale
+        self.max_ctrl_lag = np.array(
+            [MAX_WRIST_POS_LAG_M] * 3
+            + [MAX_WRIST_ROT_LAG_RAD] * 3
+            + [MAX_FINGER_CTRL_LAG_RAD] * (self.model.nu - 6),
+            dtype=float,
+        )
         self.action_space = spaces.Box(-1.0, 1.0, shape=(self.model.nu,), dtype=np.float32)
-        self._obs_dim = 2 * self.model.nu + 28
+        self._obs_dim = 3 * self.model.nu + 28
         self.observation_space = spaces.Box(
             -np.inf, np.inf, shape=(self._obs_dim,), dtype=np.float32
         )
@@ -760,6 +768,8 @@ class BowlContactEnv(gym.Env):
             self.ctrl_high,
             self.data.qvel[self.actuator_joint_dof],
             self.qvel_scale,
+            self._ctrl_target,
+            self.max_ctrl_lag,
             object_position,
             _wxyz_from_matrix(object_rotation),
             self._episode_origin_position,
@@ -815,24 +825,27 @@ class BowlContactEnv(gym.Env):
             self.ctrl_low,
             self.ctrl_high,
         )
-        q_fingers = self.data.qpos[self.actuator_joint_qpos[6:]]
-        self._ctrl_target[6:] = np.clip(
-            self._ctrl_target[6:],
-            np.maximum(self.ctrl_low[6:], q_fingers - MAX_FINGER_CTRL_LAG_RAD),
-            np.minimum(self.ctrl_high[6:], q_fingers + MAX_FINGER_CTRL_LAG_RAD),
+        q_all = self.data.qpos[self.actuator_joint_qpos]
+        self._ctrl_target = np.clip(
+            self._ctrl_target,
+            np.maximum(self.ctrl_low, q_all - self.max_ctrl_lag),
+            np.minimum(self.ctrl_high, q_all + self.max_ctrl_lag),
         )
         self.data.ctrl[:] = self._ctrl_target
         for _ in range(self.control_repeat):
             mujoco.mj_step(self.model, self.data)
             self._sim_step += 1
         self._control_step += 1
-        q_fingers_post = self.data.qpos[self.actuator_joint_qpos[6:]]
-        self._ctrl_target[6:] = np.clip(
-            self._ctrl_target[6:],
-            np.maximum(self.ctrl_low[6:], q_fingers_post - MAX_FINGER_CTRL_LAG_RAD),
-            np.minimum(self.ctrl_high[6:], q_fingers_post + MAX_FINGER_CTRL_LAG_RAD),
+        q_all_post = self.data.qpos[self.actuator_joint_qpos]
+        self._ctrl_target = np.clip(
+            self._ctrl_target,
+            np.maximum(self.ctrl_low, q_all_post - self.max_ctrl_lag),
+            np.minimum(self.ctrl_high, q_all_post + self.max_ctrl_lag),
         )
-        self.data.ctrl[6:] = self._ctrl_target[6:]
+        self.data.ctrl[:] = self._ctrl_target
+        wrist_lag_z_mm = float(
+            (self._wrist_body_rot @ (self._ctrl_target[:3] - q_all_post[:3]))[2] * 1000.0
+        )
 
         object_position, object_rotation = self._current_object_pose()
         target_position, target_rotation, _ = self._reference_pose()
@@ -903,6 +916,7 @@ class BowlContactEnv(gym.Env):
         info.update(
             {
                 "max_finger_torque_nm": max_finger_torque_nm,
+                "wrist_lag_z_mm": wrist_lag_z_mm,
                 "thumb_force_n": float(closure_telemetry["thumb_force_n"]),
                 "other_finger_force_n": float(closure_telemetry["other_finger_force_n"]),
                 "opposition_cos": float(closure_telemetry["opposition_cos"]),

@@ -319,8 +319,10 @@ class ContactEnvironmentTest(unittest.TestCase):
             env = BowlContactEnv(hand="allegro", reward_mode=mode, seed=7)
             try:
                 obs, _ = env.reset(seed=7)
-                self.assertEqual(obs.shape, (2 * env.model.nu + 28,))
-                self.assertEqual(env.observation_space.shape, (2 * env.model.nu + 28,))
+                nu = env.model.nu
+                self.assertEqual(obs.shape, (3 * nu + 28,))
+                self.assertEqual(env.observation_space.shape, (3 * nu + 28,))
+                np.testing.assert_allclose(obs[2 * nu : 3 * nu], 0.0, atol=1e-9)
                 observations.append(obs)
             finally:
                 env.close()
@@ -361,6 +363,51 @@ class ContactEnvironmentTest(unittest.TestCase):
                 q_cur = env.data.qpos[env.actuator_joint_qpos[6:]]
                 lag = np.max(np.abs(env._ctrl_target[6:] - q_cur))
                 self.assertLessEqual(float(lag), 0.10 + 1e-6, msg=f"step={step} lag={lag}")
+        finally:
+            env.close()
+
+    def test_wrist_and_finger_ctrl_target_enforce_anti_windup_bounds(self):
+        env = BowlContactEnv(
+            hand="allegro",
+            reward_mode="soft-region",
+            seed=0,
+            randomize_reset=False,
+            pregrasp_mode="contact-prior",
+        )
+        try:
+            for sign in (-1.0, 1.0):
+                env.reset(seed=0)
+                act = np.full(env.action_space.shape, sign, dtype=np.float32)
+                for step in range(30):
+                    _, _, _, _, info = env.step(act)
+                    q_cur = env.data.qpos[env.actuator_joint_qpos]
+                    lag = np.abs(env._ctrl_target - q_cur)
+                    self.assertLessEqual(float(np.max(lag[:3])), 0.035 + 1e-6, msg=f"sign={sign} step={step}")
+                    self.assertLessEqual(float(np.max(lag[3:6])), 0.25 + 1e-6, msg=f"sign={sign} step={step}")
+                    self.assertLessEqual(float(np.max(lag[6:])), 0.10 + 1e-6, msg=f"sign={sign} step={step}")
+                    self.assertIn("wrist_lag_z_mm", info)
+                    self.assertTrue(np.isfinite(float(info["wrist_lag_z_mm"])))
+
+            # Smash wrist down along world -z into table for 30 steps, then reverse full-speed upward:
+            # palm real world Z must rise (dz > 0) within 4 steps.
+            env.reset(seed=0)
+            world_down_q = env._wrist_body_rot.T @ np.array([0.0, 0.0, -1.0])
+            press_act = np.zeros(env.action_space.shape, dtype=np.float32)
+            press_act[:3] = np.clip(world_down_q, -1.0, 1.0)
+            for step in range(30):
+                env.step(press_act)
+                q_cur = env.data.qpos[env.actuator_joint_qpos]
+                lag = np.abs(env._ctrl_target - q_cur)
+                self.assertLessEqual(float(np.max(lag[:3])), 0.035 + 1e-6, msg=f"press step={step}")
+            palm_z_before = float(env.data.site_xpos[env.palm_site_id, 2])
+            lift_act = -press_act
+            rose_within_4 = False
+            for _ in range(4):
+                env.step(lift_act)
+                if float(env.data.site_xpos[env.palm_site_id, 2]) - palm_z_before > 0.0:
+                    rose_within_4 = True
+                    break
+            self.assertTrue(rose_within_4, msg="Palm world Z failed to rise within 4 steps after table press")
         finally:
             env.close()
 

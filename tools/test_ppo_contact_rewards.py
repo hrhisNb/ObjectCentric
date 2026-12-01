@@ -223,7 +223,56 @@ class ObjectFollowRewardTest(unittest.TestCase):
             origin_rotation=self.identity,
         )
         self.assertGreater(oracle_r, lifted_r)
-        self.assertLessEqual(oracle_r, 2.0)
+        self.assertAlmostEqual(oracle_r, 2.0, delta=1e-9)
+
+    def test_multiplicative_ro_blocks_in_place_tilt_arbitrage_and_rewards_real_lift(self):
+        target_pos = np.array([0.0, 0.0, 0.30])
+        target_rot = Rotation.from_euler("x", np.radians(26.0)).as_matrix()
+
+        in_place_tilt = object_follow_reward(
+            np.array([0.0, 0.0, 0.015]),
+            target_rot,
+            target_pos,
+            target_rot,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertLess(in_place_tilt, 0.15)
+
+        tilted_lift_rot = target_rot @ Rotation.from_euler("y", np.radians(70.0)).as_matrix()
+        lifted_tilted = object_follow_reward(
+            np.array([0.0, 0.0, 0.10]),
+            tilted_lift_rot,
+            target_pos,
+            target_rot,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertGreater(lifted_tilted, 0.45)
+        self.assertGreater(lifted_tilted, in_place_tilt)
+
+    def test_multiplicative_ro_supports_flat_zero_rotation_tasks(self):
+        target_pos = np.array([0.0, 0.0, 0.20])
+        level_r = object_follow_reward(
+            target_pos,
+            self.identity,
+            target_pos,
+            self.identity,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertAlmostEqual(level_r, 2.0, delta=1e-9)
+
+        tipped_rot = Rotation.from_euler("x", np.radians(90.0)).as_matrix()
+        tipped_r = object_follow_reward(
+            target_pos,
+            tipped_rot,
+            target_pos,
+            self.identity,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertAlmostEqual(tipped_r, 1.5, delta=1e-9)
 
 
 class ContactTrackGateTest(unittest.TestCase):
@@ -297,6 +346,8 @@ class ObservationTest(unittest.TestCase):
         q = np.array([0.5, -0.25] + [0.5] * 4)
         qvel = np.array([0.25, -0.5, 0.0, 1.0, -1.0, 2.0])
         qvel_scale = np.array([0.5, 0.5, 0.5, 2.0, 2.0, 2.0])
+        ctrl_targets = q + np.array([0.0175, -0.035, 0.0, 0.125, -0.25, 0.05])
+        ctrl_lag_scale = np.array([0.035, 0.035, 0.035, 0.25, 0.25, 0.10])
         identity = np.array([1.0, 0.0, 0.0, 0.0])
         pads_obj = np.array(
             [[0.05, 0.0, 0.02], [-0.05, 0.01, 0.01], [-0.05, -0.01, 0.01]]
@@ -307,6 +358,8 @@ class ObservationTest(unittest.TestCase):
             high,
             joint_velocities=qvel,
             joint_vel_scale=qvel_scale,
+            ctrl_targets=ctrl_targets,
+            ctrl_lag_scale=ctrl_lag_scale,
             object_position=[0.1, 0.2, 0.3],
             object_quaternion_wxyz=identity,
             episode_origin_position=[0.1, 0.2, 0.3],
@@ -324,6 +377,8 @@ class ObservationTest(unittest.TestCase):
             high,
             joint_velocities=qvel,
             joint_vel_scale=qvel_scale,
+            ctrl_targets=q,
+            ctrl_lag_scale=ctrl_lag_scale,
             object_position=[0.1, 0.2, 0.3],
             object_quaternion_wxyz=identity,
             episode_origin_position=[0.1, 0.2, 0.3],
@@ -335,12 +390,19 @@ class ObservationTest(unittest.TestCase):
             pad_positions_in_object=pads_obj + 0.01,
             progress=0.5,
         )
-        self.assertEqual(obs0.shape, (2 * len(q) + 28,))
+        self.assertEqual(obs0.shape, (3 * len(q) + 28,))
         self.assertFalse(np.allclose(obs0, obs1))
         # Normalized qvel sits immediately after joint_norm
         np.testing.assert_allclose(obs0[len(q) : 2 * len(q)], qvel / qvel_scale, atol=1e-6)
+        # Normalized ctrl lag sits immediately after joint_vel_norm
+        np.testing.assert_allclose(
+            obs0[2 * len(q) : 3 * len(q)],
+            np.clip((ctrl_targets - q) / ctrl_lag_scale, -1.0, 1.0),
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(obs1[2 * len(q) : 3 * len(q)], np.zeros_like(q), atol=1e-6)
         # Progress index
-        self.assertAlmostEqual(float(obs1[2 * len(q) + 6]), 0.5, delta=1e-6)
+        self.assertAlmostEqual(float(obs1[3 * len(q) + 6]), 0.5, delta=1e-6)
         # Palm relative position in object frame (/ 0.1)
         np.testing.assert_allclose(obs0[-15:-12], [0.0, 0.0, 0.5], atol=1e-6)
         np.testing.assert_allclose(obs1[-15:-12], [0.2, 0.0, 0.5], atol=1e-6)
@@ -365,7 +427,7 @@ class ObservationTest(unittest.TestCase):
             return np.r_[xyzw[3], xyzw[:3]]
 
         obs0 = build_observation(
-            q, low, high, qvel, scale,
+            q, low, high, qvel, scale, q, scale,
             obj_p0, to_wxyz(obj_R0), obj_p0, to_wxyz(obj_R0),
             obj_p0 + [0.0, 0.0, 0.1], to_wxyz(obj_R0),
             palm_p0, to_wxyz(palm_R0), pads_obj, 0.0,
@@ -374,7 +436,7 @@ class ObservationTest(unittest.TestCase):
         obj_p1 = obj_p0 + shift
         palm_p1 = obj_p1 + yaw.apply(palm_p0 - obj_p0)
         obs1 = build_observation(
-            q, low, high, qvel, scale,
+            q, low, high, qvel, scale, q, scale,
             obj_p1, to_wxyz(yaw * obj_R0), obj_p1, to_wxyz(yaw * obj_R0),
             obj_p1 + [0.0, 0.0, 0.1], to_wxyz(yaw * obj_R0),
             palm_p1, to_wxyz(yaw * palm_R0), pads_obj, 0.0,

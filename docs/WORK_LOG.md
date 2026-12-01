@@ -2,7 +2,64 @@
 
 > 记录实际发生的数据处理、实测数字与产物路径。倒序，新在上。
 
-> **最新实验状态（2026-12-01）**
+> **最新实验状态（2026-12-02）**
+> - **M1.7（归一化乘性 $R_o$ + 全自由度手腕/手指抗积分饱和 + 伺服滞后本体观测补齐）已完成两级闭环闯关，Allegro 在干净无穿模物理下首次跑通四组完整同协议消融闭环**：
+>   - **机制修复与开训前 4 道门禁全绿**：`sim/ppo_contact_rewards.py` 升级 `object_follow_reward` 为位移推进度 $\eta_{\text{pos}} \times (1.5 + 0.5 s_{\text{rot}})$ 归一化乘性核并扩展 `build_observation` 至 `3*nu + 28` 维（纳入归一化 `ctrl_target - qpos`）；`sim/ppo_contact_env.py` 统一对全自由度执行前后双夹紧抗积分饱和（手腕位置 `±0.035 m`、手腕旋转 `±0.25 rad`、手指 `±0.10 rad`）并暴露只读 `wrist_lag_z_mm`。`.venv-ppo` 单测 **52/52 OK**、`.venv-spider` **14/14 OK**、`preflight_ppo_contact.py` **`pass=true`**（吞吐 `2584 / 3139 sps`）、三组 6 轨迹反事实景观 100% PASS。
+>   - **第一关（Allegro + `contact-prior` 固定初态 300k，3 局）**：`exact-point` 与 `soft-region` 双双 **3/3 (100.0%)** 零掉落通关（离地 `86–87` 步、最大离地抬升 `325.4 / 383.3 mm`、手-碗穿透 `p95 = 0.00 mm / max = 0.82–1.36 mm`、力闭合 `87` 步、`opp_cos = 0.962–0.974`），大比分通过 Go 门禁。
+>   - **第二关（Allegro + `contact-prior` 标准随机初态 300k，四组 × 20 种子）**：
+>     - **`exact-point`**：**20/20 (100.0%)** (`[83.9%, 100.0%]`)，零掉落，离地 `87.0` 步，最大离地抬升中位数 **`457.7 mm`**（`[411.9, 497.9]`），全 20 局手-碗穿透 **`max = 0.00 mm / p95 = 0.00 mm`**，力闭合 `85.5` 步、`opp_cos = 0.976`、`pinch = 101.2 N`；
+>     - **`soft-region`**：**20/20 (100.0%)** (`[83.9%, 100.0%]`)，零掉落，离地 `87.0` 步，最大离地抬升中位数 **`267.0 mm`**（`[254.4, 285.0]`），手-碗穿透 **`max = 2.36 mm / p95 = 0.00 mm`**，力闭合 `85.0` 步、`opp_cos = 0.893`、`pinch = 70.6 N`；
+>     - **`paper-Rf`**：**0/20 (0.0%)** (`[0.0%, 16.1%]`)，离地仅 `16.0` 步、`34.4 mm`；
+>     - **`no-contact-control`**：**0/20 (0.0%)** (`[0.0%, 16.1%]`)，离地仅 `8.0` 步、`30.7 mm`，`opp_steps = 0.0`。
+>     - 全部 6 段双视角 `1280×480` 101 帧 H.264 MP4 已通过四步自检与关键帧目视核验，待用户最终目视验收视频。
+
+---
+
+## 2026-12-02 星期三 · M1.7：归一化乘性 $R_o$ + 手腕抗积分饱和 + 伺服滞后观测补齐与 Allegro 两级闭环闯关
+
+### 做了什么
+
+1. **归一化位移门控 $R_o$ 与本体伺服滞后观测（`D:\ObjectCentric\sim\ppo_contact_rewards.py`）**：
+   - 重写 `object_follow_reward(..., origin_position, origin_rotation)` 为 $R_o = \eta_{\text{pos}} \cdot (1.5 + 0.5 s_{\text{rot}})$，其中 $\eta_{\text{pos}} = \operatorname{clip}((d_0 - d)/\max(d_0, 0.05), 0, 1)$、$s_{\text{rot}} = \operatorname{clip}(1 - \theta/(\pi/2), 0, 1)$，彻底消除原地歪碗套利与空中倾斜倒扣位移分，同时保持无 `origin` 时的局部基础核向后兼容。
+   - 扩充 `build_observation(...)` 新增 `ctrl_targets` 与 `ctrl_lag_scale` 参数，在 `joint_vel_norm` 紧后方拼接归一化伺服滞后 `ctrl_lag_norm`（切片 `[2*nu:3*nu]`），总观测维度升级为 `3*nu + 28`（Inspire `82` 维 / Allegro `94` 维），保持末尾 `obs[-15:]` SE(2) 不变块位置不变。
+2. **全自由度（手腕 + 手指）抗积分饱和与观测接线（`D:\ObjectCentric\sim\ppo_contact_env.py`）**：
+   - 新增模块常量 `MAX_WRIST_POS_LAG_M = 0.035`、`MAX_WRIST_ROT_LAG_RAD = 0.25`，在 `BowlContactEnv.__init__` 构造 `self.max_ctrl_lag` 并将 `self._obs_dim` 更新为 `3 * self.model.nu + 28`。
+   - 在 `step()` 的 `mj_step` 循环前后统一对全自由度 `self._ctrl_target` 执行抗积分饱和夹紧并写入 `self.data.ctrl[:]`，向 `info` 新增只读诊断字段 `wrist_lag_z_mm`（不参与奖励或成功门）；`_observation()` 传入 `self._ctrl_target` 与 `self.max_ctrl_lag`。
+3. **TDD 单元测试更新（`tools/test_ppo_contact_rewards.py`、`tools/test_ppo_contact_env.py`）**：
+   - 先红后绿新增防原地歪碗套利、平举零旋转兼容、94 维滞后观测、reset 滞后归零及全自由度抗积分饱和（含压桌 30 步反转 4 步内抬升回弹）测试。
+
+### 开训前 4 道强制预检门（100% PASS）
+
+- `.venv-ppo` 全量单测：**52 / 52 OK**（17.07 s）；
+- `.venv-spider` 接触几何单测（`tools.test_object_contact`）：**14 / 14 OK**（0.48 s）；
+- `tools.preflight_ppo_contact`（`D:\ObjectCentric\docs\logs\ppo_contact_preflight.json`，**`pass = true`**）：双手 3 s 静置漂移 `4.66e-14 / 3.58e-14 mm`（0 接触）；20 种子 SE(2) `pad_err = 2.51e-13 / 1.62e-13 mm`、`rf_t0 = 2.10`、`rf_spread < 2e-15`；奖励耗时 `36.12 / 36.27 µs`；8-env 吞吐 **`2583.5 / 3139.4 sps`**；
+- 三组 6 轨迹反事实奖励景观（`--landscape-only`）：`allegro/spider`（`lift15 - floor_pin = +213.6 ~ +219.2`）、`allegro/contact-prior`（`+290.5 ~ +298.0`，`floor_pin` 的 `R_o_sum = 0.79`）、`inspire/contact-prior`（`+257.8 ~ +258.5`）全部通过 `pen <= 4.0 mm` 与单调性硬断言。
+
+### 第一关（固定初态 300k，3 局）与第二关（标准随机初态 300k，20 局）实测全表
+
+> 统计口径：成功率括号内为 95% Wilson 置信区间（%）；离地步数为评估回合中位数（步）；最大离地抬升为完全离地步内质心最大抬升中位数及 `[min, max]` 区间（mm）；终态倾角为末帧中位数（deg）；手-碗穿透为全评估最大单步穿透与单回合 p95 中位数（mm）；跨指/手-地穿透与峰值力矩为全评估最大值（mm / N·m）；只读力闭合三项为整回合 `opposed_closure` 步数中位数（步）、离地步内 `opposition_cos` 中位数与离地步内最小侧对捏力 `min(f_thumb, f_other)` 中位数（N）；奖励分项为全评估步均值（分/步）与占 `R_total` 百分比（%）。
+
+| 关卡 / 奖励组 | 成功率 (%)（95% Wilson CI） | 掉落 (局) | 离地步数 (步) | 最大离地抬升中位 `[min, max]` (mm) | 终态倾角 (deg) | 手-碗穿透 最大 / p95 (mm) | 跨指 / 手-地穿透最大 (mm) | 峰值力矩 (N·m) | 力闭合步数 / 余弦 / 对捏力 (N) | `R_o` / `R_f` / `R_geom` / `R_bin` / `R_succ` / `R_total` (分/步；括号为占比%) | `train_succ` (次) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- | :---: |
+| **第一关 `exact-point`** (固定, 3局) | **3/3 (100.0%)** `[43.9%, 100.0%]` | 0 | 86.0 | **325.4** `[325.4, 325.4]` | 90.2 | **1.36 / 0.00** | 0.45 / 0.00 | 3.00 | 87.0 / 0.962 / 71.1 | `0.632(12.4) / 0.000(0.0) / 0.906(17.8) / 0.767(15.0) / 2.790(54.8) / 5.095` | 1,763 |
+| **第一关 `soft-region`** (固定, 3局) | **3/3 (100.0%)** `[43.9%, 100.0%]` | 0 | 87.0 | **383.3** `[383.3, 383.3]` | 116.8 | **0.82 / 0.00** | 2.11 / 0.00 | 3.00 | 87.0 / 0.974 / 64.8 | `0.553(11.5) / 0.000(0.0) / 0.793(16.6) / 0.656(13.7) / 2.790(58.2) / 4.793` | 1,907 |
+| **第二关 `paper-Rf`** (随机, 20局) | **0/20 (0.0%)** `[0.0%, 16.1%]` | 0 | 16.0 | 34.4 `[24.8, 40.8]` | 65.2 | 5.85 / 2.00 | 0.80 / 1.30 | 3.00 | 46.0 / 0.795 / 24.7 | `0.112(7.9) / 0.925(64.8) / 0.000(0.0) / 0.390(27.3) / 0.000(0.0) / 1.428` | 0 |
+| **第二关 `exact-point`** (随机, 20局) | **20/20 (100.0%)** `[83.9%, 100.0%]` | 0 | 87.0 | **457.7** `[411.9, 497.9]` | 72.2 | **0.00 / 0.00** | 2.02 / 1.06 | 3.00 | **85.5 / 0.976 / 101.2** | `0.699(14.0) / 0.000(0.0) / 0.728(14.6) / 0.663(13.3) / 2.896(58.1) / 4.986` | 1,774 |
+| **第二关 `soft-region`** (随机, 20局) | **20/20 (100.0%)** `[83.9%, 100.0%]` | 0 | 87.0 | **267.0** `[254.4, 285.0]` | 87.3 | **2.36 / 0.00** | 1.95 / 0.00 | 3.00 | **85.0 / 0.893 / 70.6** | `0.626(12.7) / 0.000(0.0) / 0.703(14.2) / 0.662(13.4) / 2.948(59.7) / 4.938` | 1,636 |
+| **第二关 `no-contact-control`** (随机, 20局) | **0/20 (0.0%)** `[0.0%, 16.1%]` | 0 | 8.0 | 30.7 `[28.4, 33.8]` | 60.1 | 1.90 / 0.00 | 1.80 / 3.21 | 3.00 | 0.0 / 0.000 / 0.0 | `0.169(100.0) / 0.000(0.0) / 0.000(0.0) / 0.000(0.0) / 0.000(0.0) / 0.169` | 0 |
+
+### 双视角 MP4 四步自检与关键帧核验（全部 101 帧、`1280×480`、H.264、像素帧差均值 > 0.5）
+
+- 第一关 `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m17_normro_antiwindup_prior_fixedreset_s0_steps300k\exact-point\policy_rollout.mp4`（407.9 KB，帧差均值 `3.36`）
+- 第一关 `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m17_normro_antiwindup_prior_fixedreset_s0_steps300k\soft-region\policy_rollout.mp4`（325.3 KB，帧差均值 `2.98`）
+- 第二关 `paper-Rf`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m17_normro_antiwindup_prior_randreset_s0_steps300k\paper-Rf\policy_rollout.mp4`（415.9 KB，帧差均值 `3.17`）
+- 第二关 `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m17_normro_antiwindup_prior_randreset_s0_steps300k\exact-point\policy_rollout.mp4`（367.2 KB，帧差均值 `2.79`，关键帧确认真实内外对捏悬空举起、零穿模）
+- 第二关 `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m17_normro_antiwindup_prior_randreset_s0_steps300k\soft-region\policy_rollout.mp4`（397.7 KB，帧差均值 `3.30`，关键帧确认真实内外对捏悬空举起、零穿模）
+- 第二关 `no-contact-control`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m17_normro_antiwindup_prior_randreset_s0_steps300k\no-contact-control\policy_rollout.mp4`（279.5 KB，帧差均值 `2.14`）
+
+---
+
+> **历史实验状态（2026-12-01）**
 > - **M1.6（路线 C：纯接触协同核 + 远/中节过滤 + `--pregrasp-mode {spider, contact-prior}` 串行对照）已完成 C-1 与 C-2 第一关，触发 Go/No-Go 门禁（未进 C-2 第二关）**：
 >   - **接口提纯与物理验证全绿**：`sim/ppo_contact_rewards.py` 升级为纯几何内外协同核（`broad 0.35 + near 0.65 * align`，`0.5*(r_in+r_out) + r_in*r_out`）；`sim/ppo_contact_env.py` 修复 `_hand_object_contacts()` 排除手掌/基座/基节误判，新增独立只读力闭合遥测（不进奖励/成功门），手腕旋转步长放宽至 `0.10 rad`，新增零 IK/零 MANO 闭式 `--pregrasp-mode contact-prior` 并升级 `_robot_follow_reward()` 线性+Slerp 插值。单测 **49/49**（`.venv-ppo`）+ **14/14**（`.venv-spider`）、`preflight_ppo_contact.py`（`pass=true`）及三组 6 轨迹反事实景观（`allegro/spider`, `allegro/contact-prior`, `inspire/contact-prior`）**100% PASS**。
 >   - **Step C-1（`spider` 原初态，Allegro 固定初态 300k，3 局）**：协同核显著促成真实力闭合（`opposed_closure_steps = 79 / 85`、`mean_opp_cos = 0.620 / 0.852`、`pinch = 24.7 / 68.7 N`、`ho_pen <= 2.91 mm`），但两组成功率均为 **0/3**（`max_air_lift = 20.2 / 47.1 mm`、`train_succ = 0`），按路线 C 触发**分支 2（C-1 证伪）**。

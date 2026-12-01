@@ -153,15 +153,27 @@ def object_follow_reward(
     origin_position=None,
     origin_rotation=None,
 ):
-    active = _base_object_score(
-        current_position, current_rotation, target_position, target_rotation
-    )
-    if origin_position is not None and origin_rotation is not None:
-        passive = _base_object_score(
-            origin_position, origin_rotation, target_position, target_rotation
+    if origin_position is None or origin_rotation is None:
+        return _base_object_score(
+            current_position, current_rotation, target_position, target_rotation
         )
-        return float(min(2.0, max(0.0, 2.0 * (active - passive))))
-    return active
+    target_pos = np.asarray(target_position, dtype=float)
+    origin_pos = np.asarray(origin_position, dtype=float)
+    current_pos = np.asarray(current_position, dtype=float)
+    d0 = float(np.linalg.norm(target_pos - origin_pos))
+    d = float(np.linalg.norm(target_pos - current_pos))
+    eta_pos = float(np.clip((d0 - d) / max(d0, 0.05), 0.0, 1.0))
+
+    theta = float(
+        np.linalg.norm(
+            Rotation.from_matrix(
+                np.asarray(target_rotation, dtype=float).T
+                @ np.asarray(current_rotation, dtype=float)
+            ).as_rotvec()
+        )
+    )
+    s_rot = float(np.clip(1.0 - theta / (0.5 * math.pi), 0.0, 1.0))
+    return float(eta_pos * (1.5 + 0.5 * s_rot))
 
 
 def action_smoothness_reward(action, previous_action):
@@ -213,6 +225,8 @@ def build_observation(
     joint_high,
     joint_velocities,
     joint_vel_scale,
+    ctrl_targets,
+    ctrl_lag_scale,
     object_position,
     object_quaternion_wxyz,
     episode_origin_position,
@@ -229,21 +243,30 @@ def build_observation(
     joint_high = np.asarray(joint_high, dtype=float)
     joint_velocities = np.asarray(joint_velocities, dtype=float)
     joint_vel_scale = np.asarray(joint_vel_scale, dtype=float)
+    ctrl_targets = np.asarray(ctrl_targets, dtype=float)
+    ctrl_lag_scale = np.asarray(ctrl_lag_scale, dtype=float)
     if not (
         joint_positions.shape
         == joint_low.shape
         == joint_high.shape
         == joint_velocities.shape
         == joint_vel_scale.shape
+        == ctrl_targets.shape
+        == ctrl_lag_scale.shape
     ):
-        raise ValueError("Joint positions, velocities, limits, and scales must have equal shape")
+        raise ValueError(
+            "Joint positions, velocities, limits, targets, and scales must have equal shape"
+        )
     half_range = 0.5 * (joint_high - joint_low)
     if np.any(half_range <= 0.0):
         raise ValueError("Joint limits must be strictly ordered")
     if np.any(joint_vel_scale <= 0.0):
         raise ValueError("Joint velocity scales must be positive")
+    if np.any(ctrl_lag_scale <= 0.0):
+        raise ValueError("Control lag scales must be positive")
     joint_norm = np.clip((joint_positions - 0.5 * (joint_high + joint_low)) / half_range, -1.0, 1.0)
     joint_vel_norm = np.clip(joint_velocities / joint_vel_scale, -1.0, 1.0)
+    ctrl_lag_norm = np.clip((ctrl_targets - joint_positions) / ctrl_lag_scale, -1.0, 1.0)
 
     origin_rotation = _matrix_from_wxyz(episode_origin_quaternion_wxyz)
     object_rotation = _matrix_from_wxyz(object_quaternion_wxyz)
@@ -275,6 +298,7 @@ def build_observation(
         [
             joint_norm,
             joint_vel_norm,
+            ctrl_lag_norm,
             object_relative_position / 0.1,
             object_relative_rotation,
             np.array([np.clip(float(progress), 0.0, 1.0)]),
