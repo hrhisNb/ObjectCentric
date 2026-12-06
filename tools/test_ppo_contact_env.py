@@ -5,8 +5,9 @@ from unittest.mock import patch
 
 import numpy as np
 import mujoco
+from scipy.spatial.transform import Rotation
 
-from sim.ppo_contact_env import REWARD_MODES, BowlContactEnv
+from sim.ppo_contact_env import REWARD_MODES, BowlContactEnv, _wxyz_from_matrix
 
 
 class ContactEnvironmentTest(unittest.TestCase):
@@ -90,22 +91,28 @@ class ContactEnvironmentTest(unittest.TestCase):
 
     def test_success_awards_ten_once_then_half_per_sustained_hold_step(self):
         self.env.reset(seed=0)
+        self.env._sim_step = 180
         object_adr = self.env.object_qpos_adr
-        self.env.data.qpos[object_adr + 2] += 0.15
+        target_pos, target_rot, _ = self.env._reference_pose()
+        self.env.data.qpos[object_adr : object_adr + 3] = target_pos
+        self.env.data.qpos[object_adr + 3 : object_adr + 7] = _wxyz_from_matrix(target_rot)
         self.env.data.qvel[:] = 0.0
         self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
         with patch.object(self.env, "_hand_object_contacts", return_value=(4, True)):
             _, _, terminated_1, _, first = self.env.step(
                 np.zeros(self.env.action_space.shape, dtype=np.float32)
             )
-            # Keep bowl above 10 cm for the second control step
-            self.env.data.qpos[object_adr + 2] = self.env._episode_origin_position[2] + 0.15
+            # Keep bowl aligned with reference pose for the second control step
+            target_pos2, target_rot2, _ = self.env._reference_pose()
+            self.env.data.qpos[object_adr : object_adr + 3] = target_pos2
+            self.env.data.qpos[object_adr + 3 : object_adr + 7] = _wxyz_from_matrix(target_rot2)
             self.env.data.qvel[:] = 0.0
             _, _, terminated_2, _, second = self.env.step(
                 np.zeros(self.env.action_space.shape, dtype=np.float32)
             )
         # Losing contact removes sustained hold bonus
-        self.env.data.qpos[object_adr + 2] = self.env._episode_origin_position[2] + 0.15
+        self.env.data.qpos[object_adr : object_adr + 3] = target_pos2
+        self.env.data.qpos[object_adr + 3 : object_adr + 7] = _wxyz_from_matrix(target_rot2)
         self.env.data.qvel[:] = 0.0
         with patch.object(self.env, "_hand_object_contacts", return_value=(0, False)):
             _, _, terminated_3, _, third = self.env.step(
@@ -127,7 +134,7 @@ class ContactEnvironmentTest(unittest.TestCase):
         self.assertFalse(second["success_event"])
         self.assertTrue(second["success"])
         self.assertFalse(terminated_2)
-        self.assertAlmostEqual(float(second["reward_success"]), 4.0)
+        self.assertAlmostEqual(float(second["reward_success"]), 4.0, delta=0.05)
 
         self.assertFalse(third["success_event"])
         self.assertTrue(third["success"])
@@ -572,6 +579,122 @@ class ContactEnvironmentTest(unittest.TestCase):
                     m_env.close()
             for obs in mode_obs[1:]:
                 np.testing.assert_allclose(obs, mode_obs[0], atol=0.0, rtol=0.0)
+
+    def test_success_blocked_during_static_approach_buffer_and_when_flipped_over_90_deg(self):
+        # 1) During static approach buffer (_sim_step=0 -> ref_disp==0), airborne lift cannot succeed
+        self.env.reset(seed=0)
+        object_adr = self.env.object_qpos_adr
+        self.env.data.qpos[object_adr + 2] += 0.15
+        self.env.data.qvel[:] = 0.0
+        self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
+        with patch.object(self.env, "_hand_object_contacts", return_value=(4, True)), \
+             patch.object(self.env, "_floor_object_contacts", return_value=0):
+            _, _, _, _, info_buf = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+        self.assertFalse(info_buf["success"])
+        self.assertEqual(float(info_buf["reward_success"]), 0.0)
+        self.assertIn("rot_error_deg", info_buf)
+
+        # 2) During lift phase (_sim_step=180), flipping > 90 deg relative to target_rotation blocks success
+        self.env.reset(seed=0)
+        self.env._sim_step = 180
+        target_pos, target_rot, _ = self.env._reference_pose()
+        flipped_rot = target_rot @ Rotation.from_euler("x", np.radians(120.0)).as_matrix()
+        self.env.data.qpos[object_adr : object_adr + 3] = target_pos
+        self.env.data.qpos[object_adr + 3 : object_adr + 7] = _wxyz_from_matrix(flipped_rot)
+        self.env.data.qvel[:] = 0.0
+        self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
+        with patch.object(self.env, "_hand_object_contacts", return_value=(4, True)), \
+             patch.object(self.env, "_floor_object_contacts", return_value=0):
+            _, _, _, _, info_flip = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+        self.assertFalse(info_flip["success"])
+        self.assertEqual(float(info_flip["reward_success"]), 0.0)
+        self.assertGreater(float(info_flip["rot_error_deg"]), 110.0)
+
+    def test_sustained_hold_reward_supports_arbitrary_tilted_reference_without_world_z_hack(self):
+        self.env.reset(seed=0)
+        object_adr = self.env.object_qpos_adr
+        origin = self.env._episode_origin_position.copy()
+        tilted_rot = Rotation.from_euler("x", np.radians(120.0)).as_matrix()
+        tilted_quat = _wxyz_from_matrix(tilted_rot)
+        target_pos = origin + np.array([0.0, 0.0, 0.20])
+
+        self.env._success_tracker._hold_time = self.env._success_tracker.hold_seconds - 0.01
+        with patch.object(self.env, "_reference_pose", return_value=(target_pos, tilted_rot, 180)), \
+             patch.object(self.env, "_hand_object_contacts", return_value=(4, True)), \
+             patch.object(self.env, "_floor_object_contacts", return_value=0):
+            # Step 1: exact 120-deg tilted pouring pose triggers full 15.0 success bonus
+            self.env.data.qpos[object_adr : object_adr + 3] = target_pos
+            self.env.data.qpos[object_adr + 3 : object_adr + 7] = tilted_quat
+            self.env.data.qvel[:] = 0.0
+            _, _, _, _, first = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+            # Step 2: aligned pouring pose earns ~4.0 sustained hold bonus
+            self.env.data.qpos[object_adr : object_adr + 3] = target_pos
+            self.env.data.qpos[object_adr + 3 : object_adr + 7] = tilted_quat
+            self.env.data.qvel[:] = 0.0
+            _, _, _, _, second = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+            # Step 3: overshooting to +0.45 m (overshoot=0.25 m) decays sustained hold bonus < 1.0
+            self.env.data.qpos[object_adr : object_adr + 3] = origin + np.array([0.0, 0.0, 0.45])
+            self.env.data.qpos[object_adr + 3 : object_adr + 7] = tilted_quat
+            self.env.data.qvel[:] = 0.0
+            _, _, _, _, third = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+
+        self.assertTrue(first["success_event"])
+        self.assertAlmostEqual(float(first["reward_success"]), 15.0, delta=1e-9)
+        self.assertGreater(float(first["object_tilt_deg"]), 110.0)
+        self.assertLess(float(first["rot_error_deg"]), 5.0)
+        self.assertAlmostEqual(float(second["reward_success"]), 4.0, delta=0.05)
+        self.assertLess(float(third["reward_success"]), 1.0)
+
+    def test_summarize_evaluation_tracks_max_tilt_rot_error_and_selects_highest_reward_video(self):
+        from tools.train_ppo_contact import select_video_episode_index, summarize_evaluation
+
+        def _row(seed, lift_mm, reward, max_tilt, rot_err):
+            return {
+                "seed": seed,
+                "success": True,
+                "success_then_dropped": False,
+                "max_lift_m": lift_mm / 1000.0,
+                "final_lift_m": lift_mm / 1000.0,
+                "airborne_steps": 80,
+                "max_airborne_lift_mm": lift_mm,
+                "final_tilt_deg": max_tilt - 5.0,
+                "max_tilt_deg": max_tilt,
+                "mean_airborne_rot_error_deg": rot_err,
+                "max_ho_penetration_mm": 0.5,
+                "p95_ho_penetration_mm": 0.0,
+                "max_self_penetration_mm": 0.5,
+                "max_floor_penetration_mm": 0.0,
+                "max_finger_torque_nm": 3.0,
+                "opposed_closure_steps": 80,
+                "mean_opposition_cos": 0.9,
+                "mean_pinch_force_n": 60.0,
+                "episode_reward": reward,
+                "mean_reward_object": 1.0,
+                "mean_reward_follow": 0.0,
+                "mean_reward_contact_geometry": 1.0,
+                "mean_reward_contact_binary": 0.5,
+                "mean_reward_success": 1.5,
+                "mean_reward_total": reward / 100.0,
+            }
+
+        ep_a = _row(10000, lift_mm=495.0, reward=300.0, max_tilt=85.0, rot_err=62.0)
+        ep_b = _row(10001, lift_mm=290.0, reward=430.0, max_tilt=25.0, rot_err=18.0)
+        agg = summarize_evaluation([ep_a, ep_b])
+        self.assertAlmostEqual(agg["max_tilt_deg_median"], 55.0, delta=1e-9)
+        self.assertAlmostEqual(agg["max_tilt_deg_max"], 85.0, delta=1e-9)
+        self.assertAlmostEqual(agg["mean_airborne_rot_error_deg_median"], 40.0, delta=1e-9)
+        self.assertAlmostEqual(agg["mean_airborne_rot_error_deg_max"], 62.0, delta=1e-9)
+        self.assertEqual(select_video_episode_index([ep_a, ep_b]), 1)
 
 
 if __name__ == "__main__":

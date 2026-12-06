@@ -109,6 +109,10 @@ def summarize_evaluation(results):
     airborne_steps = np.array([item["airborne_steps"] for item in results], dtype=float)
     max_airborne_mm = np.array([item["max_airborne_lift_mm"] for item in results], dtype=float)
     final_tilts = np.array([item["final_tilt_deg"] for item in results], dtype=float)
+    max_tilts = np.array([item["max_tilt_deg"] for item in results], dtype=float)
+    air_rot_errs = np.array(
+        [item["mean_airborne_rot_error_deg"] for item in results], dtype=float
+    )
     max_ho_pens = np.array([item["max_ho_penetration_mm"] for item in results], dtype=float)
     p95_ho_pens = np.array([item["p95_ho_penetration_mm"] for item in results], dtype=float)
     max_self_pens = np.array([item["max_self_penetration_mm"] for item in results], dtype=float)
@@ -134,6 +138,12 @@ def summarize_evaluation(results):
         "final_tilt_deg_mean": float(np.mean(final_tilts)) if total else 0.0,
         "final_tilt_deg_median": float(np.median(final_tilts)) if total else 0.0,
         "final_tilt_deg_max": float(np.max(final_tilts)) if total else 0.0,
+        "max_tilt_deg_mean": float(np.mean(max_tilts)) if total else 0.0,
+        "max_tilt_deg_median": float(np.median(max_tilts)) if total else 0.0,
+        "max_tilt_deg_max": float(np.max(max_tilts)) if total else 0.0,
+        "mean_airborne_rot_error_deg_mean": float(np.mean(air_rot_errs)) if total else 0.0,
+        "mean_airborne_rot_error_deg_median": float(np.median(air_rot_errs)) if total else 0.0,
+        "mean_airborne_rot_error_deg_max": float(np.max(air_rot_errs)) if total else 0.0,
         "max_ho_penetration_mm_mean": float(np.mean(max_ho_pens)) if total else 0.0,
         "max_ho_penetration_mm_median": float(np.median(max_ho_pens)) if total else 0.0,
         "max_ho_penetration_mm_p95": float(np.percentile(max_ho_pens, 95)) if total else 0.0,
@@ -167,6 +177,18 @@ def summarize_evaluation(results):
     }
 
 
+def select_video_episode_index(results):
+    return max(
+        range(len(results)),
+        key=lambda index: (
+            results[index]["success"],
+            not results[index]["success_then_dropped"],
+            results[index]["episode_reward"],
+            results[index]["final_lift_m"],
+        ),
+    )
+
+
 def evaluate(
     model,
     hand,
@@ -192,6 +214,8 @@ def evaluate(
         airborne_steps = 0
         max_airborne_lift_mm = 0.0
         final_tilt_deg = 0.0
+        max_tilt_deg = 0.0
+        airborne_rot_errors = []
         ho_pens = []
         max_self_pen_mm = 0.0
         max_floor_pen_mm = 0.0
@@ -218,6 +242,7 @@ def evaluate(
             max_lift = max(max_lift, lift)
             final_lift = lift
             final_tilt_deg = float(info["object_tilt_deg"])
+            max_tilt_deg = max(max_tilt_deg, final_tilt_deg)
             ho_pens.append(float(info["hand_object_penetration_mm"]))
             max_self_pen_mm = max(max_self_pen_mm, float(info["hand_self_penetration_mm"]))
             max_floor_pen_mm = max(max_floor_pen_mm, float(info["hand_floor_penetration_mm"]))
@@ -227,6 +252,7 @@ def evaluate(
             if int(info["floor_object_contacts"]) == 0:
                 airborne_steps += 1
                 max_airborne_lift_mm = max(max_airborne_lift_mm, 1000.0 * lift)
+                airborne_rot_errors.append(float(info.get("rot_error_deg", 0.0)))
                 airborne_opp_cos.append(float(info.get("opposition_cos", 0.0)))
                 airborne_pinch_forces.append(
                     min(
@@ -263,6 +289,10 @@ def evaluate(
                 "airborne_steps": int(airborne_steps),
                 "max_airborne_lift_mm": float(max_airborne_lift_mm),
                 "final_tilt_deg": float(final_tilt_deg),
+                "max_tilt_deg": float(max_tilt_deg),
+                "mean_airborne_rot_error_deg": float(np.mean(airborne_rot_errors))
+                if airborne_rot_errors
+                else 0.0,
                 "max_ho_penetration_mm": float(np.max(ho_pens)) if ho_pens else 0.0,
                 "p95_ho_penetration_mm": float(np.percentile(ho_pens, 95)) if ho_pens else 0.0,
                 "max_self_penetration_mm": float(max_self_pen_mm),
@@ -297,15 +327,7 @@ def evaluate(
     env.close()
 
     if video_path and results:
-        best_index = max(
-            range(len(results)),
-            key=lambda index: (
-                results[index]["success"],
-                results[index]["max_airborne_lift_mm"],
-                results[index]["final_lift_m"],
-                results[index]["max_lift_m"],
-            ),
-        )
+        best_index = select_video_episode_index(results)
         best_seed = int(results[best_index]["seed"])
         render_env = BowlContactEnv(
             hand=hand,
@@ -382,7 +404,12 @@ def main():
     parser.add_argument("--n-envs", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--eval-episodes", type=int, default=None)
-    parser.add_argument("--no-randomize-reset", action="store_true")
+    parser.add_argument(
+        "--no-randomize-reset",
+        "--fixed-reset",
+        dest="no_randomize_reset",
+        action="store_true",
+    )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--no-video", action="store_true")

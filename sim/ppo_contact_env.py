@@ -1,5 +1,6 @@
 """MuJoCo bowl-lift environment for reward ablation with contact priors."""
 
+import math
 from pathlib import Path
 
 import gymnasium as gym
@@ -48,6 +49,9 @@ MAX_WRIST_POS_LAG_M = 0.035
 MAX_WRIST_ROT_LAG_RAD = 0.25
 MAX_FINGER_CTRL_LAG_RAD = 0.10
 MAX_CLEAN_PENETRATION_MM = 4.0
+MIN_LIFT_PHASE_REF_DISP_M = 0.02
+MAX_SUCCESS_ROT_ERROR_RAD = 0.5 * np.pi
+HOLD_OVERSHOOT_DEADBAND_M = 0.06
 
 
 def _matrix_from_wxyz(quaternion):
@@ -866,8 +870,11 @@ class BowlContactEnv(gym.Env):
         lift = float(self.data.xpos[self.object_body_id, 2] - self._episode_initial_z)
 
         ref_disp = float(np.linalg.norm(target_position - self._episode_origin_position))
+        obj_disp = float(np.linalg.norm(object_position - self._episode_origin_position))
+        overshoot_m = max(0.0, obj_disp - ref_disp)
         pos_err = float(np.linalg.norm(target_position - object_position))
-        track_gate = contact_track_gate(ref_disp, pos_err)
+        rot_err = float(_geodesic_angle(target_rotation, object_rotation))
+        track_gate = contact_track_gate(ref_disp, pos_err, rot_err)
 
         geometry_term, binary_term = contact_terms(
             self.reward_mode, contact_result.reward, thumb_and_other
@@ -881,11 +888,16 @@ class BowlContactEnv(gym.Env):
             else 0.0
         )
 
+        pose_valid_for_success = (
+            (ref_disp > MIN_LIFT_PHASE_REF_DISP_M)
+            and (rot_err <= MAX_SUCCESS_ROT_ERROR_RAD)
+        )
         airborne_clean_opposed = (
             bool(thumb_and_other)
             and (floor_contacts == 0)
             and (ho_pen_mm <= MAX_CLEAN_PENETRATION_MM)
             and (self_pen_mm <= MAX_CLEAN_PENETRATION_MM)
+            and pose_valid_for_success
         )
         self._success = self._success_tracker.update(
             lift, airborne_clean_opposed, self.control_dt
@@ -899,7 +911,11 @@ class BowlContactEnv(gym.Env):
             and lift >= self._success_tracker.lift_threshold_m
             and airborne_clean_opposed
         ):
-            success_reward = 4.0
+            hold_rot_scale = max(0.0, math.cos(rot_err))
+            hold_overshoot_scale = math.exp(
+                -8.0 * max(0.0, overshoot_m - HOLD_OVERSHOOT_DEADBAND_M)
+            )
+            success_reward = 4.0 * hold_rot_scale * hold_overshoot_scale
         else:
             success_reward = 0.0
         reward = follow_term + odom + contact_term + success_reward
@@ -917,6 +933,7 @@ class BowlContactEnv(gym.Env):
             {
                 "max_finger_torque_nm": max_finger_torque_nm,
                 "wrist_lag_z_mm": wrist_lag_z_mm,
+                "rot_error_deg": float(np.degrees(rot_err)),
                 "thumb_force_n": float(closure_telemetry["thumb_force_n"]),
                 "other_finger_force_n": float(closure_telemetry["other_finger_force_n"]),
                 "opposition_cos": float(closure_telemetry["opposition_cos"]),

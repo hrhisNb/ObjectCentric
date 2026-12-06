@@ -248,8 +248,17 @@ class ObjectFollowRewardTest(unittest.TestCase):
             origin_position=self.origin,
             origin_rotation=self.identity,
         )
-        self.assertGreater(lifted_tilted, 0.45)
+        lifted_upright = object_follow_reward(
+            np.array([0.0, 0.0, 0.10]),
+            target_rot,
+            target_pos,
+            target_rot,
+            origin_position=self.origin,
+            origin_rotation=self.identity,
+        )
+        self.assertGreater(lifted_tilted, 0.25)
         self.assertGreater(lifted_tilted, in_place_tilt)
+        self.assertGreater(lifted_upright, 2.0 * lifted_tilted)
 
     def test_multiplicative_ro_supports_flat_zero_rotation_tasks(self):
         target_pos = np.array([0.0, 0.0, 0.20])
@@ -272,13 +281,14 @@ class ObjectFollowRewardTest(unittest.TestCase):
             origin_position=self.origin,
             origin_rotation=self.identity,
         )
-        self.assertAlmostEqual(tipped_r, 1.5, delta=1e-9)
+        self.assertAlmostEqual(tipped_r, 0.6, delta=1e-9)
 
 
 class ContactTrackGateTest(unittest.TestCase):
-    def test_approach_phase_stays_unity(self):
-        self.assertEqual(contact_track_gate(0.0, 0.15), 1.0)
-        self.assertEqual(contact_track_gate(0.02, 0.25), 1.0)
+    def test_near_origin_grasp_stays_unity_while_early_catapult_or_flip_decays(self):
+        self.assertAlmostEqual(contact_track_gate(0.0, 0.02, 0.30), 1.0, delta=1e-12)
+        self.assertLess(contact_track_gate(0.0, 0.24, 0.0), 0.20)
+        self.assertLess(contact_track_gate(0.20, 0.01, np.pi), 0.02)
 
     def test_lift_phase_uses_3d_error_with_3cm_deadband_and_zero_floor(self):
         self.assertAlmostEqual(contact_track_gate(0.10, 0.0), 1.0, delta=1e-12)

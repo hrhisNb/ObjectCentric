@@ -125,10 +125,11 @@ def contact_terms(reward_mode, geometry_reward, thumb_and_other):
     raise ValueError(f"Unknown reward mode: {reward_mode}")
 
 
-def contact_track_gate(ref_displacement_m, pos_error_m):
-    if float(ref_displacement_m) <= 0.02:
-        return 1.0
-    return float(math.exp(-8.0 * max(0.0, float(pos_error_m) - 0.03)))
+def contact_track_gate(ref_displacement_m, pos_error_m, rot_error_rad=0.0):
+    del ref_displacement_m
+    pos_gate = math.exp(-8.0 * max(0.0, float(pos_error_m) - 0.03))
+    rot_gate = math.exp(-1.5 * max(0.0, float(rot_error_rad) - 0.50))
+    return float(pos_gate * rot_gate)
 
 
 def _base_object_score(position, rotation, target_position, target_rotation):
@@ -173,7 +174,7 @@ def object_follow_reward(
         )
     )
     s_rot = float(np.clip(1.0 - theta / (0.5 * math.pi), 0.0, 1.0))
-    return float(eta_pos * (1.5 + 0.5 * s_rot))
+    return float(eta_pos * (0.6 + 1.4 * s_rot))
 
 
 def action_smoothness_reward(action, previous_action):

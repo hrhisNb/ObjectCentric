@@ -2,7 +2,65 @@
 
 > 记录实际发生的数据处理、实测数字与产物路径。倒序，新在上。
 
-> **最新实验状态（2026-12-02）**
+> **最新实验状态（2026-12-06）**
+> - **M1.8（6D 参考位姿门控 + 姿态强化 $R_o$ + 持续保持 6D 调制与视频选种修复）已完成 4 道预检与第一关（固定初态 300k），翻碗问题在 `exact-point` 上已彻底根治，但两组各因单一子门禁未同时满足触发第一关 No-Go（严格按门禁停止，未跑第二关）**：
+>   - **代码与开训前 4 道门禁全绿**：`sim/ppo_contact_rewards.py` 移除 `contact_track_gate` 缓冲期豁免并升级为 6D 位姿门控，`object_follow_reward` 强化姿态配比至 `0.6 + 1.4 * s_rot`；`sim/ppo_contact_env.py` 堵死 `ref_disp <= 0.02 m` 缓冲期抢跑与 `rot_err > 90°` 翻转成功漏洞，持续保持奖调制为 `4.0 * max(0, cos(rot_err)) * exp(-8 * max(0, overshoot - 0.06))`；`tools/train_ppo_contact.py` 补齐 `max_tilt_deg` / `mean_airborne_rot_error_deg` 统计并将视频选种改为高回报代表局。`.venv-ppo` 单测 **55/55 OK**、`.venv-spider` **14/14 OK**、`preflight_ppo_contact.py` **`pass=true`**（吞吐 `2611 / 2704 sps`）、三组 6 轨迹反事实景观 100% PASS。
+>   - **第一关（Allegro + `contact-prior` 固定初态 300k，3 局）与 Go/No-Go 判定（`No-Go`，停在第一关）**：
+>     - **`exact-point`**：**3/3 (100.0%)** 零掉落、手-碗穿透 **`0.00 / 0.00 mm`**、力闭合 **`86.0` 步 (`cos = 0.999`, `89.2 N`)**，**防翻转硬门禁大比分通关**（离地姿态误差 **`17.4° <= 40°`**、回合峰值倾角 **`39.9° <= 60°`**、终态倾角 **`33.0°`**；关键帧目视确认全程碗口正朝上、无扣翻），但 `t=70..100` 未刹停导致最大离地抬升 **`484.6 mm > 400.0 mm`**，仅此一项超限；
+>     - **`soft-region`**：**3/3 (100.0%)** 零掉落、最大离地抬升 **`311.3 mm`**（精准贴合 30 cm 无冲顶）、手-碗穿透 **`1.50 / 0.00 mm`**，但 300k 步内 `train_succ` 仅 `19` 次尚未充分收敛，后段 `t=70..90` 发生侧倾（离地姿态误差 `47.1° > 40°`、峰值倾角 `98.3° > 60°`）。
+>   - **待决策**：两项核心改进分别被两组验证有效（`exact-point` 已彻底正立且零穿模、`soft-region` 已精准停在 311 mm），已附逐 10 步遥测与关键帧核验待用户拍板下一步微调策略后推进第二关。
+
+---
+
+## 2026-12-06 星期日 · M1.8：6D 参考位姿门控与持续保持调制（第一关验证与 No-Go 精确诊断）
+
+### 做了什么
+
+1. **6D `contact_track_gate` 与姿态强化 $R_o$（`D:\ObjectCentric\sim\ppo_contact_rewards.py`）**：
+   - 删除 `contact_track_gate` 在 `ref_displacement_m <= 0.02` 时的无条件 `1.0` 豁免，升级为 6D 位姿门控 `exp(-8 * max(0, pos_err - 0.03)) * exp(-1.5 * max(0, rot_err - 0.50))`（默认 `rot_error_rad=0.0` 向后兼容）；
+   - 将 `object_follow_reward` 乘性核姿态配比由 `(1.5 + 0.5 * s_rot)` 升级为 `(0.6 + 1.4 * s_rot)`（满分仍 `2.0`，90° 侧翻上限压至 `0.6`）。
+2. **去缓冲期抢跑与 6D 持续保持调制（`D:\ObjectCentric\sim\ppo_contact_env.py`）**：
+   - 新增模块常量 `MIN_LIFT_PHASE_REF_DISP_M = 0.02`、`MAX_SUCCESS_ROT_ERROR_RAD = 0.5 * np.pi`、`HOLD_OVERSHOOT_DEADBAND_M = 0.06`；
+   - `step()` 中要求 `ref_disp > 0.02` 且 `rot_err <= pi/2` 才允许计入悬空成功保持，持续保持奖调制为 `4.0 * max(0, cos(rot_err)) * exp(-8 * max(0, overshoot_m - 0.06))`（完全基于 $SE(3)$ 参考位姿，零世界 $+Z$ 硬编码），向 `info` 新增只读 `rot_error_deg`。
+3. **姿态评估遥测补齐与视频选种修复（`D:\ObjectCentric\tools\train_ppo_contact.py`）**：
+   - 单局与汇总新增 `max_tilt_deg` 与 `mean_airborne_rot_error_deg`（mean/median/max）；新增 `select_video_episode_index()` 按 `(success, not dropped, episode_reward, final_lift_m)` 选代表性视频局，并兼容 `--fixed-reset` 与 `--no-randomize-reset` 别名。
+4. **TDD 单元测试（`tools/test_ppo_contact_rewards.py`、`tools/test_ppo_contact_env.py`）**：
+   - 先红后绿新增 6D 门控衰减、缓冲期禁抢跑、>90° 翻转禁成功、120° 倾斜参考位姿通用性回归及高回报视频选种单元测试。
+
+### 开训前 4 道强制预检门（100% PASS）
+
+- `.venv-ppo` 全量单元测试：**55 / 55 OK**（20.45 s）；
+- `.venv-spider` 接触几何单测（`tools.test_object_contact`）：**14 / 14 OK**（0.58 s）；
+- `tools.preflight_ppo_contact`（`D:\ObjectCentric\docs\logs\ppo_contact_preflight.json`，**`"pass": true`**）：双手 3 s 静置漂移 `4.66e-14 / 3.58e-14 mm`（0 接触）；20 种子 SE(2) `pad_err = 2.51e-13 / 1.62e-13 mm`、`rf_t0 = 2.10`、`rf_spread < 2e-15`；奖励耗时 `37.66 / 37.93 µs`；8-env 吞吐 **`2611.3 / 2703.6 sps`**；
+- 三组 6 轨迹反事实奖励景观（`--landscape-only`）：`allegro/spider`（`lift15 - floor_pin = +111.7 ~ +117.5`）、`allegro/contact-prior`（`+271.7 ~ +279.0`）、`inspire/contact-prior`（`+152.6 ~ +153.2`），均通过 `pen <= 4.0 mm` 与严格单调性硬断言。
+
+### 第一关实测（Allegro + `contact-prior` 固定初态 300k，3 局）与 M1.7 同口径对比
+
+> 统计口径：成功率括号内为 95% Wilson CI（%）；离地步数为评估回合中位数（步）；最大离地抬升为离地步内质心最大抬升中位数及 `[min, max]`（mm）；离地参考姿态误差为离地步内相对参考 $\hat{R}_t$ 测地角均值在回合上的中位数 / 最大值（deg）；终态倾角与回合峰值倾角为世界 $+Z$ 倾角中位数（deg）；穿透为全评估最大单步穿透 / 单回合 p95 中位数（mm）；力矩为峰值手指力矩最大值（N·m）；只读力闭合为整回合步数中位数 / 离地步反向余弦中位数 / 离地步最小侧对捏力中位数（N）。
+
+| 阶段 / 奖励组（固定初态, 3局） | 成功率 (%) `[95% Wilson CI]` | 掉落 (局) | 离地步数 (步) | 最大离地抬升中位 `[min, max]` (mm) | 离地参考姿态误差中位 / 最大 (deg) | 终态倾角 / 回合峰值倾角中位 (deg) | 手-碗穿透 最大 / p95 (mm) | 跨指 / 手-地穿透最大 (mm) | 峰值力矩 (N·m) | 力闭合步数 / 余弦 / 对捏力 (N) | `R_o` / `R_geom` / `R_bin` / `R_succ` / `R_total` (分/步；括号为占比%) | `train_succ` (次) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- | :---: |
+| M1.7 `exact-point` (对照) | 3/3 (100.0%) `[43.9%, 100.0%]` | 0 | 86.0 | 325.4 `[325.4, 325.4]` | 121.4 (回放) | 90.2 / 120.6 (回放) | 1.36 / 0.00 | 0.45 / 0.00 | 3.00 | 87.0 / 0.962 / 71.1 | `0.632(12.4) / 0.906(17.8) / 0.767(15.0) / 2.790(54.8) / 5.095` | 1,763 |
+| M1.7 `soft-region` (对照) | 3/3 (100.0%) `[43.9%, 100.0%]` | 0 | 87.0 | 383.3 `[383.3, 383.3]` | 169.8 (回放) | 116.8 / 176.9 (回放) | 0.82 / 0.00 | 2.11 / 0.00 | 3.00 | 87.0 / 0.974 / 64.8 | `0.553(11.5) / 0.793(16.6) / 0.656(13.7) / 2.790(58.2) / 4.793` | 1,907 |
+| **M1.8 `exact-point`** | **3/3 (100.0%)** `[43.9%, 100.0%]` | 0 | 83.0 | 484.6 `[484.6, 484.6]` | **17.4 / 17.4** | **33.0 / 39.9** | **0.00 / 0.00** | 1.09 / 0.00 | 3.00 | **86.0 / 0.999 / 89.2** | `0.474(14.4) / 0.616(18.7) / 0.506(15.4) / 1.692(51.5) / 3.288` | 668 |
+| **M1.8 `soft-region`** | **3/3 (100.0%)** `[43.9%, 100.0%]` | 0 | 72.0 | **311.3** `[311.3, 311.3]` | 47.1 / 47.1 | 73.4 / 98.3 | **1.50 / 0.00** | 2.82 / 0.00 | 3.00 | 72.0 / 0.789 / 55.2 | `0.465(17.0) / 0.848(31.1) / 0.530(19.4) / 0.883(32.4) / 2.726` | 19 |
+
+### 第一关 No-Go 逐 10 步遥测与关键帧目视诊断（未跑第二关）
+
+- **`exact-point`（姿态彻底正立，仅末段未刹停超调）**：
+  - `t=1..100` 全程 `rot_err = 11.0°–29.7°`、`tilt = 12.3°–39.9°`，关键帧（`t=0, 25, 50, 75, 100`）目视确认拇指内壁 + 食/中指外壁对捏稳固、碗口全程朝上无扣翻、无肉眼可见穿模；
+  - 唯一不达 Go 门禁项：`t=70` 到达 `349.9 mm`（`Rs=3.88, Ro=1.23` 峰值）后，`t=80..100` 仍保持 `lagZ = +17.2 -> +13.9 mm` 缓慢上行至 `484.6 mm`（`over = 175.1 mm`，此时 `Rs` 仍有 `+1.38/步`），300k 步内未把末段 `action_z` 刹停归零。
+- **`soft-region`（高度精准停在 311 mm，但训练成功样本少导致后段未稳姿）**：
+  - `t=60..100` 稳稳停在 `211.6 -> 307.2 -> 303.8 -> 278.8 mm`（`over = 0.0 mm`），但 300k 内 `train_succ` 仅 `19` 次，策略在 `t=70..90` 仍发生侧倾（`rot_err = 48.9° -> 96.1°`、`tilt = 68.1° -> 100.9°`，`t=90` 触发 `Rs = 0.00` 后 `t=100` 回调至 `54.7°`），关键帧确认 `t=75, 100` 明显侧挂失去正立姿态。
+
+### 双视角 MP4 四步自检与关键帧核验（全部 101 帧、`1280×480`、H.264、非静帧）
+
+- 第一关 `exact-point`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m18_6dpose_antiwindup_prior_fixedreset_s0_steps300k\exact-point\policy_rollout.mp4`（337.4 KB，帧差均值 `2.41`）
+- 第一关 `soft-region`：`D:\ObjectCentric\data\experiments\ppo_contact_allegro_m18_6dpose_antiwindup_prior_fixedreset_s0_steps300k\soft-region\policy_rollout.mp4`（398.9 KB，帧差均值 `3.10`）
+
+---
+
+> **历史实验状态（2026-12-02）**
 > - **M1.7（归一化乘性 $R_o$ + 全自由度手腕/手指抗积分饱和 + 伺服滞后本体观测补齐）已完成两级闭环闯关，Allegro 在干净无穿模物理下首次跑通四组完整同协议消融闭环**：
 >   - **机制修复与开训前 4 道门禁全绿**：`sim/ppo_contact_rewards.py` 升级 `object_follow_reward` 为位移推进度 $\eta_{\text{pos}} \times (1.5 + 0.5 s_{\text{rot}})$ 归一化乘性核并扩展 `build_observation` 至 `3*nu + 28` 维（纳入归一化 `ctrl_target - qpos`）；`sim/ppo_contact_env.py` 统一对全自由度执行前后双夹紧抗积分饱和（手腕位置 `±0.035 m`、手腕旋转 `±0.25 rad`、手指 `±0.10 rad`）并暴露只读 `wrist_lag_z_mm`。`.venv-ppo` 单测 **52/52 OK**、`.venv-spider` **14/14 OK**、`preflight_ppo_contact.py` **`pass=true`**（吞吐 `2584 / 3139 sps`）、三组 6 轨迹反事实景观 100% PASS。
 >   - **第一关（Allegro + `contact-prior` 固定初态 300k，3 局）**：`exact-point` 与 `soft-region` 双双 **3/3 (100.0%)** 零掉落通关（离地 `86–87` 步、最大离地抬升 `325.4 / 383.3 mm`、手-碗穿透 `p95 = 0.00 mm / max = 0.82–1.36 mm`、力闭合 `87` 步、`opp_cos = 0.962–0.974`），大比分通过 Go 门禁。
