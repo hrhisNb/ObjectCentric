@@ -52,6 +52,7 @@ MAX_CLEAN_PENETRATION_MM = 4.0
 MIN_LIFT_PHASE_REF_DISP_M = 0.02
 MAX_SUCCESS_ROT_ERROR_RAD = 0.5 * np.pi
 HOLD_OVERSHOOT_DEADBAND_M = 0.06
+HOLD_OVERSHOOT_DECAY_RATE = 12.0
 
 
 def _matrix_from_wxyz(quaternion):
@@ -913,7 +914,8 @@ class BowlContactEnv(gym.Env):
         ):
             hold_rot_scale = max(0.0, math.cos(rot_err))
             hold_overshoot_scale = math.exp(
-                -8.0 * max(0.0, overshoot_m - HOLD_OVERSHOOT_DEADBAND_M)
+                -HOLD_OVERSHOOT_DECAY_RATE
+                * max(0.0, overshoot_m - HOLD_OVERSHOOT_DEADBAND_M)
             )
             success_reward = 4.0 * hold_rot_scale * hold_overshoot_scale
         else:

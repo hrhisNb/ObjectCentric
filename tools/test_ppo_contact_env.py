@@ -640,11 +640,18 @@ class ContactEnvironmentTest(unittest.TestCase):
             _, _, _, _, second = self.env.step(
                 np.zeros(self.env.action_space.shape, dtype=np.float32)
             )
-            # Step 3: overshooting to +0.45 m (overshoot=0.25 m) decays sustained hold bonus < 1.0
-            self.env.data.qpos[object_adr : object_adr + 3] = origin + np.array([0.0, 0.0, 0.45])
+            # Step 3: moderate overshoot (+0.30 m -> overshoot=0.10 m) decays with k=12
+            self.env.data.qpos[object_adr : object_adr + 3] = origin + np.array([0.0, 0.0, 0.30])
             self.env.data.qpos[object_adr + 3 : object_adr + 7] = tilted_quat
             self.env.data.qvel[:] = 0.0
             _, _, _, _, third = self.env.step(
+                np.zeros(self.env.action_space.shape, dtype=np.float32)
+            )
+            # Step 4: severe overshoot (+0.45 m -> overshoot=0.25 m) strongly decays hold bonus < 0.5
+            self.env.data.qpos[object_adr : object_adr + 3] = origin + np.array([0.0, 0.0, 0.45])
+            self.env.data.qpos[object_adr + 3 : object_adr + 7] = tilted_quat
+            self.env.data.qvel[:] = 0.0
+            _, _, _, _, fourth = self.env.step(
                 np.zeros(self.env.action_space.shape, dtype=np.float32)
             )
 
@@ -653,7 +660,9 @@ class ContactEnvironmentTest(unittest.TestCase):
         self.assertGreater(float(first["object_tilt_deg"]), 110.0)
         self.assertLess(float(first["rot_error_deg"]), 5.0)
         self.assertAlmostEqual(float(second["reward_success"]), 4.0, delta=0.05)
-        self.assertLess(float(third["reward_success"]), 1.0)
+        self.assertGreater(float(third["reward_success"]), 2.0)
+        self.assertLess(float(third["reward_success"]), 2.75)
+        self.assertLess(float(fourth["reward_success"]), 0.5)
 
     def test_summarize_evaluation_tracks_max_tilt_rot_error_and_selects_highest_reward_video(self):
         from tools.train_ppo_contact import select_video_episode_index, summarize_evaluation
